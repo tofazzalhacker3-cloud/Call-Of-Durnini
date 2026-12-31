@@ -264,3 +264,9 @@ Nothing here writes to their API, forges proofs, or touches accounts. The mod re
 - Overlay projection and the three camera hook are **not testable** in this box (no WebGL, no live server). If `cam fallback` shows in the HUD, the projection is running on the snapshot-derived basis.
 - No APK binary is compiled here — there is no Android SDK in this sandbox. The Gradle project and the CI workflow are complete; one push gets you a signed debug APK.
 - Gun-against-server: this build assumes the live server parses `42["act", ["f", slot, alt, yaw, pitch, seq]]` the same way the shipped client does. That format is read straight out of their own `tryFire`/`sendAct` code, so it will hold until they change the protocol — and when they do, `onOutbound` is the one function you re-derive.
+
+## Bookmarklet (one-line inject)
+
+`bookmarklet.txt` = full engine + panel as a single `javascript:` URL (~43 KB).
+Open the game tab first, then run the bookmarklet; reload destroys it, so inject before joining a match.
+`bookmarklet.html` is a click-to-copy page. Chrome Android blocks `javascript:` from bookmarks - use the userscript there.
