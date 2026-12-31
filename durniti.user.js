@@ -45,7 +45,7 @@
       aim: true, aimHead: true, anyAimHead: true, headBias: 0.18, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
       autoKill: true, autoKillRate: 130, fireLock: true,
-      infAmmo: false, noReload: false, noRecoil: true, lead: true, __v: 7
+      noRecoil: true, lead: true, __v: 18
     },
     stats: {
       frames: 0, draws: 0, enemies: 0, hits: 0, heads: 0, shots: 0, locks: 0, comp: 0,
@@ -1089,6 +1089,12 @@
     const c = Object.assign({}, inc);
     if (c.aim === false && !c.aimExplicit) delete c.aim;
     Object.assign(S.settings, c);
+    // one switch owns the whole aim stack: on = head lock + fire lock + auto fire, off = all of it
+    const on = !!S.settings.aim;
+    S.settings.aimHead = on;
+    S.settings.anyAimHead = on;
+    S.settings.fireLock = on;
+    S.settings.autoKill = on;
   }
   addEventListener('message', ev => {
     const d = ev.data;
@@ -1130,7 +1136,7 @@
       aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
       autoKill: true, autoKillRate: 130, fireLock: true,
-      infAmmo: false, noReload: false, noRecoil: true, lead: true
+      noRecoil: true, lead: true
     },
     tele: {}
   };
@@ -1142,13 +1148,19 @@
     S.settings.aim = true; S.settings.aimFov = Math.max(120, S.settings.aimFov || 90);
     S.settings.__v = 12; save0();
   }
+  if (S.settings.__v < 18) {                 // one aimbot switch owns head lock, fire lock and auto fire
+    S.settings.aim = true; S.settings.aimHead = true; S.settings.anyAimHead = true;
+    S.settings.fireLock = true; S.settings.autoKill = true;
+    S.settings.infAmmo = false; S.settings.noReload = false;
+    S.settings.__v = 18; save0();
+  }
   if (S.settings.__v < 7) {
     S.settings.aimOnFire = false; S.settings.aimFov = 90; S.settings.aimSmooth = 0.9;
     S.settings.fireRange = 260; S.settings.fireHold = 300;
     S.settings.noRecoil = true; S.settings.lead = true; S.settings.__v = 7;
   }
   function save0() { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} }
-  const save = () => { S.settings.__v = 12; save0(); };
+  const save = () => { S.settings.__v = 18; save0(); };
   const push = () => { try { window.postMessage({ __durniti: true, type: 'settings', settings: S.settings }, '*'); } catch (e) {} };
 
   const css = document.createElement('style');
@@ -1175,8 +1187,6 @@
 #dvp .pill{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.05);border-radius:11px;padding:7px 4px;text-align:center}
 #dvp .pill s{display:block;text-decoration:none;font-size:9px;letter-spacing:.11em;text-transform:uppercase;color:#77a594;margin-bottom:1px}
 #dvp .pill b{font-size:14px;font-weight:700;color:#fff}
-#dvp-verdict{font-size:11px;color:#ffd23f;background:rgba(255,210,63,.07);border:1px solid rgba(255,210,63,.16);
- border-radius:10px;padding:6px 9px;margin-bottom:6px}
 #dvp .g{font-size:9.5px;letter-spacing:.17em;text-transform:uppercase;color:#5f9b83;font-weight:600;margin:11px 2px 3px}
 #dvp .r{display:flex;align-items:center;gap:10px;padding:8px 2px;border-top:1px solid rgba(255,255,255,.05)}
 #dvp .g+.r{border-top:0}
@@ -1205,10 +1215,6 @@
 #dvp .made{margin-top:5px;font-size:10px;color:#5f8d7b;border:0;padding:0}
 #dvp .made b{color:#39d98a}
 #dvp-note{font-size:10.5px;color:#7fae9b;margin-top:6px}
-#dvp-diag{font-size:10px;color:#8be3ba;background:rgba(57,217,138,.08);border:1px solid rgba(57,217,138,.14);
- border-radius:9px;padding:5px 8px;margin-top:8px;letter-spacing:.02em}
-#dvp-test{width:100%;margin-top:6px;min-height:32px;border-radius:9px;border:1px solid rgba(57,217,138,.28);
- background:rgba(57,217,138,.1);color:#bff3d8;font:inherit;font-size:11.5px}
 #dvp-note .w{color:#ffb3ac}
 #dvp-fab{position:fixed;left:10px;top:44%;width:68px;height:68px;border-radius:20px;z-index:2147483645;
  display:flex;align-items:center;justify-content:center;
@@ -1236,19 +1242,11 @@
       ['teamCheck', 'Only enemies', 'Teammates stay hidden']
     ]],
     ['Aim', [
-      ['aim', 'Aim assist', 'Locks on while you shoot'],
-      ['fireLock', 'Lock on fire', 'Every bullet snaps to the head'],
-      ['aimHead', 'Head shots', 'Always lands on the skull'],
-      ['anyAimHead', 'Chest counts as head', 'Body shots snap up to the head'],
-      ['autoKill', 'Hands-free kills', 'Fires by itself at anyone in front']
+      ['aim', 'Aimbot', 'Head lock, fires and kills by itself']
     ]],
     ['Recoil', [
       ['noRecoil', 'No recoil', 'The gun stays on target'],
       ['lead', 'Follow runners', 'Aims ahead of moving targets']
-    ]],
-    ['Ammo', [
-      ['infAmmo', 'Endless ammo', 'Keeps the magazine full'],
-      ['noReload', 'No reload', 'Skips the reload wait']
     ]]
   ];
   const SL = [
@@ -1272,9 +1270,7 @@
        <div class="pill"><s>Health</s><b id="dvp-hp">—</b></div>
        <div class="pill"><s>Ammo</s><b id="dvp-am">—</b></div>
      </div>
-     <div id="dvp-verdict">connecting…</div>
-     <div id="dvp-diag">aim engine warming up…</div>
-     <button id="dvp-test">Test shot — prove the lock</button>`;
+     `;
   for (const [grp, rows] of T) {
     html += `<div class="g">${grp}</div>`;
     for (const [k, label, hint] of rows) {
@@ -1425,16 +1421,7 @@
     t('dvp-sh', (d.shots || 0) + (d.akShots ? '·ak' + d.akShots : ''));
     t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
     t('dvp-ia', (d.inSeen || 0) + '/' + (d.actSeen || 0));
-    t('dvp-verdict', d.verdict || '');
-    const diag = el.querySelector('#dvp-diag');
-    if (diag) {
-      const seen = d.fireSeen || 0, rew = d.fireRewritten || 0, cam = d.camLock || 0, hit = d.hits || 0;
-      diag.textContent = 'shots ' + rew + '/' + seen + ' onto the head · pulled ' + (d.aimDelta || 0) + '°'
-        + ' · view ' + (cam ? 'locked' : 'free') + ' · hits ' + hit;
-      diag.style.color = rew && !hit ? '#ffd23f' : '#8be3ba';
-      const tp = (d.types || []).slice(0, 3).map((t) => t[0] + ' ' + t[1]).join(' · ');
-      if (tp) diag.textContent += ' · wire: ' + tp;
-    }
+
     const lk = el.querySelector('#dvp-lock');
     lk.textContent = d.locked ? 'LOCKED' : (d.reason || 'no target');
     lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';
@@ -1445,17 +1432,6 @@
     else if (!d.draws) note.innerHTML = '<span class="w">no draw</span>';
     else note.textContent = '';
   });
-
-  const testBtn = el.querySelector('#dvp-test');
-  if (testBtn) testBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    try {
-      const api = window.__durnitiApi;
-      const ok = api && api.testShot ? api.testShot() : false;
-      testBtn.textContent = ok ? 'shot sent to the head ✓' : 'no enemy in the aim window';
-      setTimeout(() => { testBtn.textContent = 'Test shot — prove the lock'; }, 1600);
-    } catch (err) { testBtn.textContent = 'test shot failed'; }
-  }, { passive: true });
 
   push();
   setInterval(push, 4000);            // survive a page reload that re-created the hook

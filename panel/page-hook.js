@@ -31,7 +31,7 @@
       aim: true, aimHead: true, anyAimHead: true, headBias: 0.18, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
       autoKill: true, autoKillRate: 130, fireLock: true,
-      infAmmo: false, noReload: false, noRecoil: true, lead: true, __v: 7
+      noRecoil: true, lead: true, __v: 18
     },
     stats: {
       frames: 0, draws: 0, enemies: 0, hits: 0, heads: 0, shots: 0, locks: 0, comp: 0,
@@ -1075,6 +1075,12 @@
     const c = Object.assign({}, inc);
     if (c.aim === false && !c.aimExplicit) delete c.aim;
     Object.assign(S.settings, c);
+    // one switch owns the whole aim stack: on = head lock + fire lock + auto fire, off = all of it
+    const on = !!S.settings.aim;
+    S.settings.aimHead = on;
+    S.settings.anyAimHead = on;
+    S.settings.fireLock = on;
+    S.settings.autoKill = on;
   }
   addEventListener('message', ev => {
     const d = ev.data;
