@@ -87,7 +87,7 @@
   const el = document.createElement('div');
   el.id = 'dvp';
   let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>v4</em><span id="dvp-min">—</span></div>
-   <div id="dvp-b"><div class="st"><span>hook <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span id="dvp-lock">idle</span></div>
+   <div id="dvp-b"><div class="st"><span>src <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span>you <b id="dvp-you">—</b></span><span id="dvp-lock">idle</span></div>
    <div class="st"><span>hp <b id="dvp-hp">—</b></span><span>ammo <b id="dvp-am">—</b></span><span>host <b id="dvp-sa">—</b></span></div>
    <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>draws <b id="dvp-dr">0</b></span></div>`;
   for (const [grp, rows] of T) {
@@ -226,7 +226,8 @@
     const t = (id, v) => { const n = el.querySelector('#' + id); if (n) n.textContent = v; };
     const dot = el.querySelector('#dvp-dot'); dot.className = d.snapReady ? 'on' : '';
     if (fab) fab.classList.toggle('on', !!d.snapReady && (d.enemies || 0) >= 0);
-    t('dvp-src', d.source || (d.snapReady ? 'ok' : 'waiting'));
+    t('dvp-src', d.src ? d.src + ':' + (d.fireSrc || '-') : (d.snapReady ? 'ok' : 'waiting'));
+    t('dvp-you', (d.you >= 0 ? d.you : '—') + '/' + (d.rows || 0));
     t('dvp-en', d.enemies || 0);
     t('dvp-hp', Number.isFinite(d.hp) ? Math.round(d.hp) : '—');
     t('dvp-am', Number.isFinite(d.ammo) ? d.ammo : '—');

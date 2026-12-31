@@ -40,7 +40,7 @@
     lastTouch: 0, taps: [], cleaned: false, guard: '', disarmedAt: 0, patched: 1,
     recoil: {}, lastShot: null, shotIdx: 0, lastGun: -1, lastShotAt: 0,
     compP: 0, compY: 0, compHold: 0,
-    lastAs: null, lastAm: null, fireSrc: 'none', reason: 'aim off', teamGuess: false, eye: [0, 1.55, 0],
+    lastAs: null, lastAm: null, fireSrc: 'none', reason: 'aim off', teamGuess: false, eye: [0, 1.55, 0], types: {},
     targets: new Map()          // pid -> last time we locked it (for hit inference)
   };
 
@@ -57,11 +57,15 @@
   // ============================================================ socket seam (1 native, masked)
   const nativeSend = WebSocket.prototype.send;
   const tapped = new WeakSet();
+  let sock = null;                                   // the socket that carries the game's own input
   try {
     WebSocket.prototype.send = function (data) {
       try {
         if (!tapped.has(this)) { tapped.add(this); this.addEventListener('message', ev => { try { onInbound(ev.data); } catch (e) {} }); }
-        if (typeof data === 'string' && data.charCodeAt(0) === 52 && data.slice(0, 3) === '42[') data = onOutbound(data);
+        if (typeof data === 'string' && data.charCodeAt(0) === 52 && data.slice(0, 3) === '42[') {
+          sock = this;
+          data = onOutbound(data);
+        }
       } catch (e) {}
       return nativeSend.call(this, data);
     };
@@ -208,9 +212,12 @@
 
   // ============================================================ outbound wire: aim
   function onOutbound(str) {
+    S.stats.outSeen = (S.stats.outSeen || 0) + 1;
     let arr;
     try { arr = JSON.parse(str.slice(2)); } catch (e) { return str; }
     if (!Array.isArray(arr) || typeof arr[0] !== 'string') return str;
+    S.types = S.types || {};
+    S.types[arr[0]] = (S.types[arr[0]] || 0) + 1;
 
     if (arr[0] === 'in' && Array.isArray(arr[1])) {
       const p = arr[1];
@@ -220,12 +227,13 @@
       // accumulated recoil is subtracted from every input until it decays - that is "no recoil".
       const firing = nowMs() - S.lastShotAt < Math.max(160, S.settings.fireHold);
       const wantAim = S.settings.aim;          // one switch: the lock lives inside the aimbot
+      S.lastIn = { p: p.slice(), at: nowMs() };
       const wantComp = S.settings.noRecoil && S.compHold > 0;
       if (!wantAim && !wantComp) return str;
       let ny = yaw, np = pitch, did = false;
       if (wantAim) {
         const aim = aimFor(yaw, pitch, S.shotIdx, firing);
-        if (aim) { ny = aim.yaw; np = aim.pitch; did = true; }
+        if (aim) { ny = aim.yaw; np = aim.pitch; did = true; S.stats.inLock = (S.stats.inLock || 0) + 1; }
       }
       if (wantComp) {
         ny -= S.compY; np = clamp(np - S.compP, -1.54, 1.54);
@@ -468,6 +476,86 @@
     return { yaw, pitch, eye, pid: best.e.pid, head: S.settings.aimHead && best.e.bone, dist: best.d, off: best.off };
   }
 
+  // ============================================================ controller path
+  // The packet rewrite is only half the story: the game rebuilds the input it sends from its own
+  // aim state every tick, and a local/offline sim never sends an `in` packet at all. Finding that
+  // state and writing the aim into it is what makes the lock actually bite on every build.
+  // The search walks React fibers (plain property reads) - nothing on the guard's watchlist.
+  let ctl = null, ctlAt = 0, ctlTries = 0;
+  function looksLikeCtl(o) {
+    if (!o || typeof o !== 'object') return false;
+    try {
+      if (typeof o.yaw !== 'number' || typeof o.pitch !== 'number') return false;
+      return !!(o.camera || o.remotes || typeof o.tryFire === 'function' || typeof o.aims === 'function');
+    } catch (e) { return false; }
+  }
+  function findCtl() {
+    if (ctl || nowMs() - ctlAt < 2000 || ctlTries > 40) return ctl;
+    ctlAt = nowMs(); ctlTries++;
+    try {
+      const roots = [];
+      const el = document.getElementById('root') || document.body;
+      if (el) roots.push(el);
+      for (const r of roots) {
+        const keys = Object.keys(r).filter(k => k.indexOf('__reactContainer$') === 0 || k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
+        const stack = keys.map(k => r[k]);
+        let n = 0;
+        while (stack.length && n++ < 6000) {
+          const f = stack.pop();
+          if (!f || typeof f !== 'object') continue;
+          const props = f.memoizedProps || f.pendingProps;
+          if (props && typeof props === 'object') {
+            for (const k in props) {
+              const v = props[k];
+              if (looksLikeCtl(v)) { ctl = v; break; }
+              if (v && typeof v === 'object' && looksLikeCtl(v.current)) { ctl = v.current; break; }
+            }
+          }
+          if (ctl) break;
+          if (f.child) stack.push(f.child);
+          if (f.sibling) stack.push(f.sibling);
+          if (f.alternate) stack.push(f.alternate);
+        }
+        if (ctl) break;
+      }
+    } catch (e) {}
+    if (ctl) S.source = 'ctl';
+    return ctl;
+  }
+  function keepAlive(t) {
+    if (!S.settings.aim || S.guard || !sock || sock.readyState !== 1) return;
+    if (!S.lastIn || t - S.lastIn.at < 700 || t - (S.lastIn.at) > 120000) return;
+    if (t - (S.injectAt || 0) < 120) return;
+    const p = S.lastIn.p.slice();
+    const aim = aimFor(+p[3] || 0, +p[4] || 0, S.shotIdx, true);
+    if (!aim) return;
+    p[0] = (p[0] | 0) + 1;                        // the sequence must keep climbing
+    p[1] = 0; p[2] = 0;                           // never invent movement
+    p[3] = r4(aim.yaw); p[4] = r4(aim.pitch);
+    S.injectAt = t;
+    S.stats.inject = (S.stats.inject || 0) + 1;
+    const f = '42' + JSON.stringify(['in', p]);
+    try { nativeSend.call(sock, f); } catch (e) { try { sock.send(f); } catch (e2) {} }
+  }
+
+  function applyCtlAim(t) {
+    if (!S.settings.aim || S.guard) return;
+    const c = findCtl();
+    if (!c) return;
+    const yaw = Number(c.yaw), pitch = Number(c.pitch);
+    if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return;
+    if (c.dead || c.spec) return;
+    const firing = t - S.lastShotAt < Math.max(160, S.settings.fireHold);
+    const a = aimFor(yaw, pitch, S.shotIdx, firing);
+    if (!a) return;
+    c.yaw = a.yaw;
+    c.pitch = clamp(a.pitch, -1.54, 1.54);
+    if (typeof c.lookYaw === 'number') c.lookYaw = c.yaw;
+    if (typeof c.lookPitch === 'number') c.lookPitch = c.pitch;
+    S.stats.ctlAim = (S.stats.ctlAim || 0) + 1;
+    S.viaCtl = true;
+  }
+
   // ============================================================ overlay
   const COL = { enemy: '#ff4d5e', mate: '#39d98a', bot: '#c08bff', head: '#ffd23f', text: '#d8fff0' };
   let canvas = null, octx = null, sceneW = innerWidth, sceneH = innerHeight, loopStarted = false;
@@ -574,6 +662,8 @@
 
   // ============================================================ frame loop
   function loop() {
+    try { applyCtlAim(nowMs()); } catch (e) {}
+    try { keepAlive(nowMs()); } catch (e) {}
     try { drawPhase(); } catch (e) {}
     requestAnimationFrame(loop);
   }
@@ -607,7 +697,9 @@
         hits: st.hits, heads: st.heads, shots: st.shots, overlayOn: !!canvas && canvas.isConnected,
         draws: st.draws, frames: st.frames, team: W.team, firing: nowMs() - S.lastShotAt < 300,
         locked: S.reason === 'locked' && S.settings.aim && !S.guard, snapHz: W.snapHz, bones: R.bones.size,
-        comp: st.comp, reason: S.guard ? 'guard' : (!S.settings.aim ? 'aim off' : S.reason), fireSrc: S.fireSrc, teamGuess: S.teamGuess
+        comp: st.comp, reason: S.guard ? 'guard' : (!S.settings.aim ? 'aim off' : S.reason), fireSrc: S.fireSrc,
+        teamGuess: S.teamGuess, src: (st.inLock || st.locks || st.ctlAim) ? (ctl ? 'ctl' : 'wire') : (ctl ? 'ctl' : 'idle'),
+        you: W.you, rows: W.rows.size, locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0
       } }));
       const vb = viewBasis();
       const me = W.you >= 0 ? W.rows.get(W.you) : null;
@@ -633,7 +725,11 @@
     S, W, R,
     feed: (obj) => onInbound('42' + JSON.stringify(obj)),
     send: (obj) => onOutbound('42' + JSON.stringify(obj)),
-    enemies, viewBasis, aimFor, post, guardTrip
+    enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim,
+    _attachCtl: (o) => { ctl = o; },
+    _setSock: (o) => { sock = o; },
+    keepAlive,
+    get ctl() { return ctl; }
   };
 })();
 
@@ -727,7 +823,7 @@
   const el = document.createElement('div');
   el.id = 'dvp';
   let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>v4</em><span id="dvp-min">—</span></div>
-   <div id="dvp-b"><div class="st"><span>hook <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span id="dvp-lock">idle</span></div>
+   <div id="dvp-b"><div class="st"><span>src <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span>you <b id="dvp-you">—</b></span><span id="dvp-lock">idle</span></div>
    <div class="st"><span>hp <b id="dvp-hp">—</b></span><span>ammo <b id="dvp-am">—</b></span><span>host <b id="dvp-sa">—</b></span></div>
    <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>draws <b id="dvp-dr">0</b></span></div>`;
   for (const [grp, rows] of T) {
@@ -866,7 +962,8 @@
     const t = (id, v) => { const n = el.querySelector('#' + id); if (n) n.textContent = v; };
     const dot = el.querySelector('#dvp-dot'); dot.className = d.snapReady ? 'on' : '';
     if (fab) fab.classList.toggle('on', !!d.snapReady && (d.enemies || 0) >= 0);
-    t('dvp-src', d.source || (d.snapReady ? 'ok' : 'waiting'));
+    t('dvp-src', d.src ? d.src + ':' + (d.fireSrc || '-') : (d.snapReady ? 'ok' : 'waiting'));
+    t('dvp-you', (d.you >= 0 ? d.you : '—') + '/' + (d.rows || 0));
     t('dvp-en', d.enemies || 0);
     t('dvp-hp', Number.isFinite(d.hp) ? Math.round(d.hp) : '—');
     t('dvp-am', Number.isFinite(d.ammo) ? d.ammo : '—');
