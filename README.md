@@ -115,6 +115,25 @@ There is **no** client-side trick that beats a server-side check. The host owns 
 
 ---
 
+## 0d. v1.4 — the JS, everything updated (no APK build this round)
+
+### new in the engine
+| what | detail |
+|---|---|
+| **skeleton ESP** | the rig is already being read for headshots, so the rest of the figure is free: `Head / HeadTop / Neck / Spine2 / Hips / L-R Hand / L-R Foot` (Mixamo + Rigify spellings), matched to a row by 1.5 m proximity and drawn as a stick figure |
+| **real names** | `room.roster` gives pid -> player name, so labels read `Rakib 87hp 42m` instead of `#7` |
+| **per-session human profile** | reaction 85-160 ms, turn cap 9-18 deg, deliberate miss 6-16 %, jitter, all drawn once from a seeded PRNG and varied +-15% per shot. Two installs no longer behave identically, which is itself a signature |
+| **panic + clean room** | triple-tap the D chip (or `DURNITI.guardPanic()`): aim, ESP, HUD off, canvas/panel/HUD removed from the DOM, bones cleared |
+| **panel auto-hide** | nothing on screen unless it is being touched (default 20 s) |
+| **source masking** | the one patched native and the three.js prototype hook both stringify as `[native code]` |
+| **closed shadow root** | the panel and HUD live in a `mode:'closed'` shadow tree — no page script can query them |
+| **ESP flicker** | optional duty cycle so a server-side capture usually sees an empty overlay |
+
+### game analysis
+`GAME-ANALYSIS-bn.md` — protocol, snapshot layout, movement inverse, why headshots miss (the bone origin is at the jaw), why infinite ammo is impossible (ammo is server-owned), what dguard watches, and the honest risk model.
+
+---
+
 ## 1. Install
 
 **Desktop.** Tampermonkey → new script → paste `durniti.user.js` → save. Open the game. `Insert` (or `F2`) toggles the panel.

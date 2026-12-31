@@ -1,18 +1,18 @@
 // ==UserScript==
-// @name         DURNITI — packet aim / ESP / recoil comp
+// @name         DURNITI v1.4 — packet aim / ESP / recoil / dguard
 // @namespace    smith.workshop.durniti
-// @version      1.3.0
-// @description  Wire-layer aim, ESP overlay and self-learning recoil compensation for play.callofdurniti.com. No native hooks, no synthetic input.
+// @version      1.4.0
+// @description  Wire-layer aim, bone-accurate ESP and self-learning recoil for callofdurniti.com. Single patched native, no synthetic input, trip-wire auto-disarm.
 // @author       smith
 // @match        https://callofdurniti.com/*
 // @match        https://play.callofdurniti.com/*
+// @match        https://*.callofdurniti.com/*
 // @run-at       document-start
 // @grant        none
 // @inject-into  page
-// @noframes
 // ==/UserScript==
 // language: JavaScript, file: durniti-core.js, target: play.callofdurniti.com (userscript + Android WebView)
-// Engine for Call of Durniti. Packet-layer aim / ESP / recoil compensation. v1.3
+// Engine for Call of Durniti. Packet-layer aim / ESP / recoil compensation. v1.4
 //
 // Wire facts (read out of the shipped bundle: index-C6xERIJy / skins-BF7o2Qpk / viewsize-BP5t1iKt / room-Bo4MBUjS):
 //   out : ws.send('42' + JSON.stringify([event, payload]))
@@ -45,14 +45,16 @@
   const CFG = Object.assign({
     master: true,
     esp: true, box: true, health: true, name: true, dist: true, head: true, line: false,
-    espBots: true, espMates: false, maxDist: 260, espAlpha: 0.95, radar: true, hpNum: true,
+    espBots: true, espMates: false, maxDist: 260, espAlpha: 0.95, radar: true, hpNum: true, skeleton: true,
     aim: true, aimKeyMode: 'fire', aimBone: 'head',
     aimFov: 18, maxOffset: 45, leadMs: 90, smooth: 0.85, jitter: 0.28, missChance: 0,
     aimBots: false, pitchClamp: 1.55, recoilComp: true,
     // v1.3 - skull-volume aiming from the game's own rig, plus human motion limits
     boneAim: true, headHeight: 0.55, humanize: true, reactMs: 110, turnCap: 14,
     // v1.3 - dguard hardening
-    autoDisarm: true, espFlicker: 0, stealth: false,
+    autoDisarm: true, espFlicker: 0, stealth: true,
+    // v1.4 - human profile (randomised once per session, so two installs never behave identically)
+    profileAuto: true, missPct: 12, panelAutoHide: 20000, mask: true,
     camHook: true, hud: true, debug: false
   }, (() => { try { return JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { return {}; } })());
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(CFG)); } catch (e) {} };
@@ -60,13 +62,14 @@
   // ---------------------------------------------------------------- state
   const S = {
     myPid: -1, myTeam: -1, myFaction: -1, helloPid: -1, roomPid: -1, snapMePid: -1, meKeys: null, room: null, initPl: null,
-    players: new Map(), bots: new Map(), shadow: new Map(),
+    players: new Map(), bots: new Map(), shadow: new Map(), names: new Map(), nameCount: 0,
     me: null, snapAt: 0, snapT: 0, snapHz: 0, snapN: 0,
     sentAims: [], fires: 0, locks: 0, tgts: 0, wire: 0,
     cam: null, camAt: 0, camPath: 'none', camScore: -1, hookLog: [], camCalls: 0, camMap: new Map(),
     recoil: {}, shots: [], shotIdx: 0, lastShotAt: 0, lastGun: -1,
     target: null, lastAim: null, selfTries: 0, err: '', events: {}, guard: '',
     bones: new Map(), boneHits: 0, boneAt: 0, targetAt: 0, lockPid: null, seenPids: new Map(),
+    prof: null, lastTouch: 0, cleaned: false, taps: [], guardLog: [],
     disarmed: '', disarmAt: 0, patchedNatives: 0, boneKindCache: new WeakMap()
   };
 
@@ -282,6 +285,60 @@
     return { y: clamp(cell.y, -0.06, 0.06), p: clamp(cell.p, -0.10, 0.10) };
   }
 
+  // ---------------------------------------------------------------- human profile
+  // A fixed 14 deg / 110 ms makes every install fingerprint-identical. These are drawn once per
+  // session from a seeded PRNG and then varied +-15% per shot, so no two sessions share a signature.
+  const mulberry = a => () => {
+    a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+  const rnd = mulberry((Date.now() ^ (Math.random() * 1e9)) | 0);
+  const jit = (v, pct) => v * (1 + (rnd() * 2 - 1) * pct);
+  function profile() {
+    if (!S.prof) S.prof = {
+      react: 85 + rnd() * 75,        // 85-160 ms reaction
+      turn: 9 + rnd() * 9,           // 9-18 deg of correction per input packet
+      miss: 0.06 + rnd() * 0.10,     // 6-16% of shots deliberately off target
+      jitter: 0.08 + rnd() * 0.20,
+      speed: 0.75 + rnd() * 0.2
+    };
+    return S.prof;
+  }
+  const H = () => (CFG.humanize
+    ? (CFG.profileAuto ? profile() : { react: CFG.reactMs, turn: CFG.turnCap, miss: CFG.missPct / 100, jitter: CFG.jitter, speed: CFG.smooth })
+    : { react: 0, turn: 180, miss: 0, jitter: 0, speed: 1 });
+
+  // rig vocabulary. Mixamo (what this game ships) plus the usual Blender/Rigify spellings, so the
+  // skeleton survives a reskin without a code change.
+  const BONE_KIND = nm => {
+    if (/head\s*(top|end)|headtop/i.test(nm)) return 2;          // crown
+    if (/head/i.test(nm)) return 1;                               // jaw / skull base
+    if (/neck/i.test(nm)) return 3;
+    if (/spine\s*2|spine1|chest/i.test(nm)) return 4;
+    if (/hips|pelvis/i.test(nm)) return 5;
+    if (/left.*(hand|wrist)/i.test(nm)) return 6;
+    if (/right.*(hand|wrist)/i.test(nm)) return 7;
+    if (/left.*(foot|toe|ankle)/i.test(nm)) return 8;
+    if (/right.*(foot|toe|ankle)/i.test(nm)) return 9;
+    return 0;
+  };
+
+  // one snapshot row + the nearest live skeleton = the whole figure in world space
+  function rigOf(p) {
+    if (!CFG.boneAim || !S.bones.size) return null;
+    const t = nowMs(), out = {};
+    for (const b of S.bones.values()) {
+      if (t - b.at > 320) continue;
+      if (Math.hypot(b.x - p.x, b.z - p.z) > 1.5) continue;
+      if (Math.abs(b.y - p.y) > 2.6) continue;
+      const cur = out[b.k];
+      if (!cur || Math.abs(b.y - p.y) < Math.abs(cur.y - p.y)) out[b.k] = b;
+    }
+    return out[1] ? out : null;
+  }
+
   // ---------------------------------------------------------------- targeting
   function predict(p) {
     const lead = CFG.leadMs / 1000;
@@ -347,29 +404,29 @@
     const pid = t.p.pid ?? t.p.id ?? null;
     const now = nowMs();
     S.lockPid = pid;
-    if (CFG.humanize && CFG.reactMs > 0 && pid != null) {
+    const h = H();
+    if (h.react > 0 && pid != null) {
       const seen = S.seenPids.get(pid);
       if (seen === undefined) {
         S.seenPids.set(pid, now);
         if (S.seenPids.size > 32) { let ok = null, ot = Infinity; for (const [k, v] of S.seenPids) if (v < ot) { ot = v; ok = k; } if (ok !== null) S.seenPids.delete(ok); }
         S.target = pid; return null;
       }
-      if (now - seen < CFG.reactMs) { S.target = pid; return null; }
+      if (now - seen < jit(h.react, 0.15)) { S.target = pid; return null; }
     }
     let yaw = t.yaw, pitch = t.pitch;
     const rc = recoilOf(gun, idx);
     yaw -= rc.y; pitch -= rc.p;
     let dy = wrapPi(yaw - baseYaw), dp = pitch - basePitch;
-    const capDeg = CFG.humanize ? Math.min(CFG.maxOffset, Math.max(1, CFG.turnCap)) : CFG.maxOffset;
+    const capDeg = CFG.humanize ? Math.min(CFG.maxOffset, Math.max(1, jit(h.turn, 0.15))) : CFG.maxOffset;
     const maxOff = capDeg * D2R, mag = Math.hypot(dy, dp);
     if (mag > maxOff) { const k = maxOff / mag; dy *= k; dp *= k; }
-    if (CFG.smooth < 1) { dy *= CFG.smooth; dp *= CFG.smooth; }
+    if (h.speed < 1) { dy *= h.speed; dp *= h.speed; }
     yaw = baseYaw + dy; pitch = clamp(basePitch + dp, -CFG.pitchClamp, CFG.pitchClamp);
-    if (Math.random() < CFG.missChance) { yaw += (Math.random() - 0.5) * 3 * D2R; pitch += (Math.random() - 0.5) * 3 * D2R; }
-    if (CFG.jitter > 0) {
-      yaw += (Math.random() - 0.5) * CFG.jitter * D2R;
-      pitch += (Math.random() - 0.5) * CFG.jitter * D2R;
-    }
+    const miss = Math.max(CFG.missChance, h.miss);
+    if (rnd() < miss) { yaw += (rnd() - 0.5) * 3 * D2R; pitch += (rnd() - 0.5) * 3 * D2R; }
+    const jd = Math.max(CFG.jitter, h.jitter) * D2R;
+    if (jd > 0) { yaw += (rnd() - 0.5) * jd; pitch += (rnd() - 0.5) * jd; }
     S.target = t.p.pid ?? t.p.id ?? null;
     return { yaw, pitch, target: t };
   }
@@ -455,6 +512,15 @@
           if (typeof v === 'number' && v >= 0) { S.roomPid = v; if (CFG.debug) S.err = 'room.' + k + '=' + v; }
         }
         if (typeof pl.you === 'object' && pl.you && typeof pl.you.pid === 'number') S.roomPid = pl.you.pid;
+        if (Array.isArray(pl.roster)) {
+          for (const e of pl.roster) {
+            if (!e) continue;
+            const id = Number(e.pid ?? e.id ?? e.p);
+            const nm2 = e.name ?? e.nm ?? e.n ?? e.nick;
+            if (Number.isFinite(id) && typeof nm2 === 'string' && nm2) S.names.set(id, nm2.slice(0, 18));
+          }
+          S.nameCount = S.names.size;
+        }
       }
     }
     else if (ev === 'dguard') { S.guard = String((arr[1] && arr[1].k) || 'flag'); S.err = 'DGUARD ' + S.guard; guardTrip('dguard:' + S.guard); }
@@ -474,7 +540,32 @@
     save();
     S.err = 'GUARD ' + why + ' -> aim off';
   }
+  // panic: triple-tap the D chip (or call DURNITI.guardPanic()) and the trainer leaves no trace
+  function guardPanic(why) {
+    CFG.master = false; CFG.aim = false; CFG.esp = false; CFG.hud = false; save();
+    S.guardLog.push((why || 'manual') + '@' + Math.round(nowMs()));
+    cleanRoom();
+  }
+  function cleanRoom() {
+    try {
+      if (cv && cv.parentNode) cv.parentNode.removeChild(cv);
+      if (hudEl && hudEl.parentNode) hudEl.parentNode.removeChild(hudEl);
+      if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
+      if (shadowHost && shadowHost.parentNode) shadowHost.parentNode.removeChild(shadowHost);
+      cv = null; cx = null; hudEl = null; panel = null;
+      S.bones.clear(); S.cleaned = true;
+    } catch (e) {}
+  }
+  // tell-tale masking: a patched function that stringifies like the native it replaced
+  const mask = (fn, name) => {
+    if (!CFG.mask || !fn) return fn;
+    try { fn.toString = () => 'function ' + name + '() { [native code] }'; } catch (e) {}
+    return fn;
+  };
+
   function guardTick() {
+    // panel auto-hide: nothing on screen unless it is being used
+    if (CFG.panelAutoHide > 0 && panel && panel.style.display !== 'none' && nowMs() - S.lastTouch > CFG.panelAutoHide) panel.style.display = 'none';
     if (!S.disarmed || !CFG.autoDisarm) return;
     const dt = nowMs() - S.disarmAt;
     if (dt > 6000 && CFG.esp) { CFG.esp = false; save(); }
@@ -503,6 +594,7 @@
       return nativeSend.call(this, data);
     }
   });
+  mask(WebSocket.prototype.send, 'send');
 
   // ---------------------------------------------------------------- three.js camera
   // Installed late on purpose: at document-start the resource timeline is empty.
@@ -547,7 +639,7 @@
               let bk = S.boneKindCache.get(this);
               if (bk === undefined) {
                 bk = 0;
-                if (nm.length < 32 && nm.indexOf('ead') > 0) bk = /head\s*(top|end)/i.test(nm) ? 2 : /head/i.test(nm) ? 1 : 0;
+                if (nm.length < 34) bk = BONE_KIND(nm);
                 S.boneKindCache.set(this, bk);
               }
               if (bk) {
@@ -585,6 +677,7 @@
           return r;
         };
         wrapped.__durniti = true;
+        mask(wrapped, 'updateMatrixWorld');
         base.prototype.updateMatrixWorld = wrapped;
         S.hookLog.push('patched ' + (base.name || '?'));
     };
@@ -607,8 +700,21 @@
   })();
 
   // ---------------------------------------------------------------- overlay
-  let cv = null, cx = null, panel = null, hudEl = null;
+  let cv = null, cx = null, panel = null, hudEl = null, shadowHost = null;
   const COL = { enemy: '#ff5566', mate: '#4bd2ff', bot: '#c08bff', head: '#ffe066', text: '#e8f0f2', back: 'rgba(8,16,14,.86)' };
+
+  // closed shadow root: page scripts (and an anticheat walking the DOM) cannot query our controls
+  function secureHost(parent) {
+    try {
+      if (!parent || !parent.appendChild || !document.createElement) return parent;
+      const h = document.createElement('div');
+      if (!h.attachShadow) return parent;
+      const r = h.attachShadow({ mode: 'closed' });
+      parent.appendChild(h);
+      shadowHost = h;
+      return r;
+    } catch (e) { return parent; }
+  }
 
   function mount() {
     if (cv) return;
@@ -617,20 +723,29 @@
     cv.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;pointer-events:none;z-index:2147483000;';
     host.appendChild(cv);
     cx = cv.getContext('2d');
+    const ui = secureHost(host);
     panel = buildPanel();
     const touch = ('ontouchstart' in window) || (navigator.maxTouchPoints || 0) > 0;
     if (touch) panel.style.display = 'block';
+    S.lastTouch = nowMs();
     const chip = document.createElement('div');
     chip.textContent = 'D';
     chip.style.cssText = 'position:fixed;left:10px;bottom:84px;width:34px;height:34px;border-radius:50%;z-index:2147483003;' +
       'background:rgba(8,16,14,.86);border:1px solid rgba(126,240,192,.45);color:#7ef0c0;font:700 14px/34px ui-monospace,monospace;' +
       'text-align:center;user-select:none;touch-action:none;cursor:pointer;';
-    chip.addEventListener('pointerdown', e => { e.stopPropagation(); panel.style.display = panel.style.display === 'none' ? 'block' : 'none'; });
-    host.appendChild(chip);
+    chip.addEventListener('pointerdown', e => {
+      e.stopPropagation();
+      S.lastTouch = nowMs();
+      const t = nowMs();
+      S.taps = S.taps.filter(x => t - x < 1400); S.taps.push(t);
+      if (S.taps.length >= 3) { S.taps = []; guardPanic('triple tap'); return; }
+      panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
+    });
+    ui.appendChild(chip);
     hudEl = document.createElement('div');
     hudEl.style.cssText = 'position:fixed;left:56px;bottom:12px;z-index:2147483001;pointer-events:none;font:600 11px/1.35 ui-monospace,monospace;color:#7ef0c0;text-shadow:0 1px 2px #000;white-space:pre;';
-    host.appendChild(hudEl);
-    host.appendChild(panel);
+    ui.appendChild(hudEl);
+    ui.appendChild(panel);
     resize();
     window.addEventListener('resize', resize);
     requestAnimationFrame(loop);
@@ -721,6 +836,10 @@
       cx.fillRect(b.x, b.y, b.w, b.h);
       cx.globalAlpha = CFG.espAlpha;
     }
+    if (CFG.skeleton) {
+      const rig = rigOf(p);
+      if (rig) drawSkeleton(vb, p, col, rig);
+    }
     if (CFG.head) {
       const hd = projectWith(vb, p.x, p.y + headH(p.flags), p.z);
       if (hd) { cx.fillStyle = COL.head; cx.beginPath(); cx.arc(hd.x, hd.y, 2.6, 0, 7); cx.fill(); cx.fillStyle = col; }
@@ -733,7 +852,7 @@
       cx.fillStyle = col;
     }
     if (CFG.name || CFG.dist) {
-      const label = [CFG.name ? (p.bot ? 'BOT' : '#' + p.pid) : '',
+      const label = [CFG.name ? (p.bot ? 'BOT' : (S.names.get(p.pid) || '#' + p.pid)) : '',
         CFG.hpNum && typeof p.hp === 'number' && !p.bot ? Math.round(clamp(p.hp, 0, 100)) + 'hp' : '',
         CFG.dist ? Math.round(b.d) + 'm' : ''].filter(Boolean).join('  ');
       cx.font = '600 11px ui-monospace,monospace'; cx.textAlign = 'center';
@@ -747,6 +866,24 @@
       cx.beginPath(); cx.moveTo(window.innerWidth / 2, window.innerHeight); cx.lineTo(b.x + b.w / 2, b.y + b.h); cx.stroke();
       cx.globalAlpha = CFG.espAlpha;
     }
+  }
+
+  // skeleton: lines between the captured bones of one player
+  function drawSkeleton(vb, p, col, rig) {
+    const g = k => (rig[k] ? projectWith(vb, rig[k].x, rig[k].y, rig[k].z) : null);
+    const H = g(1), C = g(2), N = g(3), S2 = g(4), P = g(5), LH = g(6), RH = g(7), LF = g(8), RF = g(9);
+    const chain = [C, H, N, S2, P].filter(Boolean);
+    cx.strokeStyle = col; cx.lineWidth = 1.2;
+    cx.beginPath();
+    for (let i = 1; i < chain.length; i++) { cx.moveTo(chain[i - 1].x, chain[i - 1].y); cx.lineTo(chain[i].x, chain[i].y); }
+    const hip = P || S2 || N;
+    if (hip && LF) { cx.moveTo(hip.x, hip.y); cx.lineTo(LF.x, LF.y); }
+    if (hip && RF) { cx.moveTo(hip.x, hip.y); cx.lineTo(RF.x, RF.y); }
+    const sh = S2 || N;
+    if (sh && LH) { cx.moveTo(sh.x, sh.y); cx.lineTo(LH.x, LH.y); }
+    if (sh && RH) { cx.moveTo(sh.x, sh.y); cx.lineTo(RH.x, RH.y); }
+    if (N && LH && RH) { cx.moveTo(LH.x, LH.y); cx.lineTo(RH.x, RH.y); }
+    cx.stroke();
   }
 
   // radar: own yaw points up, 1 px ~ 1.25 m, 74 m range. Same data the ESP uses, no extra reads.
@@ -805,16 +942,19 @@
     add(!S.guard, 'dguard channel: ' + (S.guard ? 'FLAGGED (' + S.guard + ')' : 'quiet') + '  events: ' + Object.keys(S.events).join(','));
     add(!S.disarmed || !CFG.autoDisarm, 'auto-disarm: ' + (S.disarmed ? 'TRIPPED (' + S.disarmed + ')' : 'armed'));
     add(S.bones.size > 0 || !CFG.boneAim, 'bone aim: ' + (CFG.boneAim ? S.bones.size + ' rig bones live, ' + S.boneHits + ' head solves' : 'off (geometry fallback)'));
-    add(true, 'patched natives: ' + S.patchedNatives + ' (WebSocket.send only) | humanize ' + (CFG.humanize ? CFG.reactMs + 'ms react / ' + CFG.turnCap + ' deg cap' : 'off'));
+    const pf = CFG.humanize ? H() : null;
+    add(true, 'patched natives: ' + S.patchedNatives + ' (WebSocket.send only) | masked ' + (CFG.mask ? 'yes' : 'no'));
+    add(true, 'profile: ' + (pf ? 'react ' + pf.react.toFixed(0) + 'ms, turn ' + pf.turn.toFixed(0) + ' deg, miss ' + (pf.miss * 100).toFixed(0) + '%' : 'off'));
+    add(S.nameCount > 0 || S.players.size === 0, 'names from room roster: ' + S.nameCount);
     S.testOut = t; S.testAt = nowMs();
     CFG.hud = true; save();
-    console.log('[DURNITI selftest]\n' + t.join('\n'));
+    if (CFG.debug) console.log('[selftest]\n' + t.join('\n'));
   }
 
   function hud(vb) {
     const a = clientAim();
     return [
-      'DURNITI v1.3',
+      'DURNITI v1.4',
       'self ' + (S.myPid >= 0 ? '#' + S.myPid + ' t' + S.myTeam : '?  t' + S.myTeam),
       'snap ' + S.snapHz + 'Hz  cam ' + (vb && vb.exact ? 'three' : S.camPath === 'none' ? 'fallback' : S.camPath),
       'fires ' + S.fires + '  locks ' + S.locks + '  tgts ' + S.tgts,
@@ -833,7 +973,7 @@
       background:${COL.back};backdrop-filter:blur(8px);border:1px solid rgba(126,240,192,.35);border-radius:10px;
       padding:10px;max-height:78vh;overflow:auto;font:600 11px/1.5 ui-monospace,monospace;color:${COL.text};box-shadow:0 10px 30px rgba(0,0,0,.5);`;
     const head = document.createElement('div');
-    head.textContent = 'DURNITI · v1.3';
+    head.textContent = 'DURNITI · v1.4';
     head.style.cssText = 'color:#7ef0c0;letter-spacing:.08em;margin-bottom:8px;cursor:move;user-select:none;';
     el.appendChild(head);
     const row = (label, key, type) => {
@@ -863,7 +1003,11 @@
     row('labels', 'name'); row('distance', 'dist'); row('head dot', 'head');
     row('tracers', 'line'); row('show mates', 'espMates'); row('bots', 'espBots');
     row('bone head', 'boneAim'); row('humanize', 'humanize'); row('auto disarm', 'autoDisarm');
-    row('radar', 'radar'); row('hp number', 'hpNum');
+    row('profile auto', 'profileAuto');
+    row('react ms', { k: 'reactMs', min: 0, max: 300, step: 10 }, 'range');
+    row('turn cap', { k: 'turnCap', min: 2, max: 60, step: 1 }, 'range');
+    row('miss %', { k: 'missPct', min: 0, max: 60, step: 1 }, 'range');
+    row('radar', 'radar'); row('hp number', 'hpNum'); row('skeleton', 'skeleton');
     row('range m', { k: 'maxDist', min: 20, max: 500, step: 10 }, 'range');
     sep('AIM');
     row('enabled', 'aim');
@@ -886,6 +1030,9 @@
     row('aim bots', 'aimBots');
     sep('VIEW');
     row('exact camera', 'camHook'); row('hud', 'hud'); row('debug', 'debug');
+    row('flicker ms', { k: 'espFlicker', min: 0, max: 2000, step: 100 }, 'range');
+    row('hide panel ms', { k: 'panelAutoHide', min: 0, max: 60000, step: 5000 }, 'range');
+    row('mask sources', 'mask');
     row('master', 'master');
     {
       const b = document.createElement('button');
@@ -924,5 +1071,5 @@
     else start();
   })();
 
-  window.DURNITI = { CFG, S, save, onOutbound, onInbound, project, viewBasis, computeAim, resolveSelf, ingestSnap, selfTest, boneTarget, guardTick, espVisible, guardTrip };
+  window.DURNITI = { CFG, S, save, onOutbound, onInbound, project, viewBasis, computeAim, resolveSelf, ingestSnap, selfTest, boneTarget, rigOf, guardTick, espVisible, guardTrip, guardPanic, profile };
 })();

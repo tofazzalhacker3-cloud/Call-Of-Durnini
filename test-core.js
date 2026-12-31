@@ -34,6 +34,8 @@ global.WebSocket = WS;
 eval(fs.readFileSync(__dirname + '/durniti-core.js', 'utf8'));
 const D = window.DURNITI;
 const { CFG, S, onOutbound, onInbound } = D;
+// deterministic runs: the per-session human profile is exercised separately in section 16
+CFG.humanize = false; CFG.profileAuto = false; CFG.missPct = 0; CFG.jitter = 0; CFG.missChance = 0;
 
 /* ---------- assert ---------- */
 let pass = 0, fail = 0;
@@ -190,7 +192,7 @@ ok(S.myPid === 7, 'hello pid 7 adopted -> ' + S.myPid);
 
 /* ================================================================= v1.3 */
 console.log('\n12. v1.3 bone aim - skull volume, not the 1.55 m guess');
-CFG.humanize = false; CFG.reactMs = 0; CFG.jitter = 0; CFG.missChance = 0; CFG.smooth = 1;
+CFG.humanize = false; CFG.profileAuto = false; CFG.reactMs = 0; CFG.jitter = 0; CFG.missChance = 0; CFG.smooth = 1;
 CFG.aimBone = 'head'; CFG.boneAim = true; CFG.headHeight = 0.55; CFG.aimFov = 90; CFG.leadMs = 0;
 for (const r of roster) if (r[0] === 10) { r[1] = 0.6; r[2] = 0; r[3] = -12; r[7] = 1; }
 for (const r of roster) if (r[0] === 7) { r[1] = 0; r[2] = 0; r[3] = 0; r[4] = 0; r[5] = 0; }
@@ -207,7 +209,7 @@ for (const v of S.bones.values()) v.at = performance.now() - 1000;
 ok(!D.boneTarget(S.players.get(10)), 'stale bones are ignored');
 
 console.log('\n13. v1.3 human motion limits');
-CFG.humanize = true; CFG.reactMs = 110; CFG.turnCap = 14; CFG.maxOffset = 180; CFG.aimFov = 180;
+CFG.humanize = true; CFG.profileAuto = false; CFG.reactMs = 110; CFG.turnCap = 14; CFG.maxOffset = 180; CFG.aimFov = 180;
 CFG.boneAim = false;
 for (const r of roster) { if (r[0] === 10) { r[1] = 0; r[3] = 12; } if (r[0] !== 10 && r[0] !== 7) { r[1] = r[0] * 3; r[3] = 40; } }
 onInbound(snap(roster, { tm: 0, vx: 0, vz: 0 }));
@@ -216,7 +218,7 @@ ok(D.computeAim(0, 0, 0, 0) === null, 'first sighting of a target is not snapped
 tick(50); ok(D.computeAim(0, 0, 0, 0) === null, 'still inside the 110 ms reaction window');
 tick(80); const ca = D.computeAim(0, 0, 0, 0);
 const turned = Math.abs(ca ? ca.yaw : 0) * 180 / Math.PI;
-ok(!!ca && turned <= 14.01, 'a 180 deg flick is capped at ' + CFG.turnCap + ' deg/shot (got ' + turned.toFixed(2) + ')');
+ok(!!ca && turned <= 14 * 1.16, 'a 180 deg flick is capped at ~' + CFG.turnCap + ' deg/shot (+-15% jitter, got ' + turned.toFixed(2) + ')');
 
 console.log('\n14. v1.3 dguard: trip, disarm, then go inert');
 CFG.humanize = false; CFG.aim = true; CFG.autoDisarm = true; CFG.esp = true; CFG.master = true;
@@ -239,6 +241,24 @@ CLOCK = 1200; ok(D.espVisible() === true, 'still visible at +200 ms');
 CLOCK = 1600; ok(D.espVisible() === false, 'hidden at +600 ms (nothing to screenshot)');
 CFG.espFlicker = 0; ok(D.espVisible() === true, 'flicker off means always visible');
 ok(S.patchedNatives === 1, 'exactly ' + S.patchedNatives + ' browser native patched (WebSocket.send)');
+
+console.log('\n16. v1.4 per-session human profile');
+CFG.humanize = true; CFG.profileAuto = true; S.prof = null;
+const pr = D.profile();
+ok(pr.react >= 85 && pr.react <= 160, 'reaction drawn in 85-160 ms (' + pr.react.toFixed(0) + ')');
+ok(pr.turn >= 9 && pr.turn <= 18, 'turn cap drawn in 9-18 deg (' + pr.turn.toFixed(1) + ')');
+ok(pr.miss > 0.05 && pr.miss < 0.2, 'deliberate miss rate ' + (pr.miss * 100).toFixed(0) + '%');
+ok(pr.jitter > 0 && pr.jitter < 0.4, 'jitter ' + pr.jitter.toFixed(2) + ' deg');
+ok(D.profile() === pr, 'profile is stable inside one session');
+CFG.boneAim = true;
+const rigRow = S.players.get(10);
+S.bones.clear();
+S.bones.set('rigHead', { k: 1, x: rigRow.x, y: rigRow.y + 1.5, z: rigRow.z, at: performance.now() });
+S.bones.set('rigNeck', { k: 3, x: rigRow.x, y: rigRow.y + 1.4, z: rigRow.z, at: performance.now() });
+S.bones.set('rigHips', { k: 5, x: rigRow.x, y: rigRow.y + 0.9, z: rigRow.z, at: performance.now() });
+const rig = D.rigOf(rigRow);
+ok(!!rig && !!rig[1] && !!rig[3] && !!rig[5], 'rigOf assembles head+neck+hips for one row');
+CFG.profileAuto = false; CFG.humanize = false;
 
 console.log('\n----------------------------------------');
 console.log(fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED');
