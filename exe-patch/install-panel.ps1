@@ -3,15 +3,20 @@
 #         install-panel.bat "C:\...\call-of-durniti"
 #         or drop "Call of Durniti.exe" onto install-panel.bat
 #
-# GitHub source (main branch):
-#   patched app  : <RAW>/exe-patch/app.asar
-#   panel engine : <RAW>/durniti-panel.js
-# A copy of both sits next to this script and is used only when GitHub is unreachable.
+# Nothing is shipped with this script: every file is downloaded from GitHub at run time.
+#   patched app  : <base>/exe-patch/app.asar
+#   panel engine : <base>/durniti-panel.js
+#   base 1 = raw.githubusercontent.com/tofazzalhacker3-cloud/Call-Of-Durnini/main
+#   base 2 = cdn.jsdelivr.net/gh/tofazzalhacker3-cloud/Call-Of-Durnini@main   (same repo, mirror)
+# A file sitting next to this script is used only as a last resort (offline mode).
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$RAW  = 'https://raw.githubusercontent.com/tofazzalhacker3-cloud/Call-Of-Durnini/main'
+$SRC = @(
+  'https://raw.githubusercontent.com/tofazzalhacker3-cloud/Call-Of-Durnini/main',
+  'https://cdn.jsdelivr.net/gh/tofazzalhacker3-cloud/Call-Of-Durnini@main'   # mirror of the same repo
+)
 function Say($msg, $color = 'Gray') { Write-Host $msg -ForegroundColor $color }
 function KB($n) { '{0:N0} KB' -f ($n / 1KB) }
 
@@ -63,27 +68,31 @@ if ($running.Count -gt 0) {
 # ---------- 3. fetch from GitHub, fall back to the local copy
 $tmp = Join-Path $env:TEMP ('durniti_' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-function Fetch($name, $localName, $mustContain) {
-  $url = "$RAW/$localName"
-  $out = Join-Path $tmp (Split-Path -Leaf $localName)
-  try {
-    Say "  Downloading $url" 'DarkGray'
-    Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing -TimeoutSec 45
-    $txt = ''
-    try { $txt = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($out)[0..([Math]::Min(8191, (Get-Item $out).Length - 1))]) } catch {}
-    if ($mustContain -and ($txt -notlike "*$mustContain*")) { throw "downloaded file does not look right (no '$mustContain')" }
-    Say "    OK  $(KB (Get-Item $out).Length) from GitHub" 'Green'
-    return $out
-  } catch {
-    Say "    GitHub failed: $($_.Exception.Message)" 'Yellow'
-    $local = Join-Path $here (Split-Path -Leaf $localName)
-    if (Test-Path $local) { Say "    using the copy next to this script" 'Yellow'; return $local }
-    Say "  ERROR: no GitHub and no local copy of $(Split-Path -Leaf $localName)." 'Red'
-    return $null
+function Fetch($label, $path, $mustContain) {
+  $out = Join-Path $tmp ([IO.Path]::GetFileName($path))
+  foreach ($base in $SRC) {
+    $url = "$base/$path"
+    try {
+      Say "  Downloading $label  <-  $url" 'DarkGray'
+      Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing -TimeoutSec 45
+      $len = (Get-Item $out).Length
+      $skip = [Math]::Max(0, [Math]::Min(8191, $len - 1))
+      $head = ''
+      try { $head = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($out)[0..$skip]) } catch {}
+      if ($mustContain -and ($head -notlike "*$mustContain*")) { throw "file does not look right (no '$mustContain')" }
+      Say "    OK  $(KB $len)" 'Green'
+      return $out
+    } catch {
+      Say "    failed: $($_.Exception.Message)" 'Yellow'
+    }
   }
+  $local = Join-Path $here ([IO.Path]::GetFileName($path))
+  if (Test-Path $local) { Say "    using the local copy next to this script" 'Yellow'; return $local }
+  Say "  ERROR: could not download $label from GitHub (no internet or repo down)." 'Red'
+  return $null
 }
 
-$panelSrc = Fetch 'durniti-panel.js' 'durniti-panel.js' '__durnitiHook'
+$panelSrc = Fetch 'panel engine' 'durniti-panel.js' '__durnitiHook'
 if (-not $panelSrc) { exit 1 }
 
 # already patched before? then only the engine needs refreshing - no locked asar, no risk
@@ -91,7 +100,7 @@ $alreadyPatched = Test-Path $panelAt
 if ($alreadyPatched) {
   Say "  app.asar is already patched - refreshing the engine only." 'Cyan'
 } else {
-  $asarSrc = Fetch 'app.asar' 'exe-patch/app.asar' 'durniti-panel.js'
+  $asarSrc = Fetch 'patched app.asar' 'exe-patch/app.asar' 'durniti-panel.js'
   if (-not $asarSrc) { exit 1 }
 
   $bak = "$target.orig"
