@@ -45,7 +45,7 @@
   const CFG = Object.assign({
     master: true,
     esp: true, box: true, health: true, name: true, dist: true, head: true, line: false,
-    espBots: true, espMates: false, maxDist: 260, espAlpha: 0.95,
+    espBots: true, espMates: false, maxDist: 260, espAlpha: 0.95, radar: true, hpNum: true,
     aim: true, aimKeyMode: 'fire', aimBone: 'head',
     aimFov: 18, maxOffset: 45, leadMs: 90, smooth: 0.85, jitter: 0.28, missChance: 0,
     aimBots: false, pitchClamp: 1.55, recoilComp: true,
@@ -705,6 +705,7 @@
       if (CFG.espBots) for (const b of S.bots.values()) drawEntity(vb, b, COL.bot);
     }
     if (CFG.master && CFG.aim) drawFov(vb);
+    if (CFG.master && CFG.esp && espVisible()) drawRadar();
     if (hudEl) hudEl.textContent = CFG.hud ? hud(vb) : '';
   }
 
@@ -732,7 +733,9 @@
       cx.fillStyle = col;
     }
     if (CFG.name || CFG.dist) {
-      const label = [CFG.name ? (p.bot ? 'BOT' : '#' + p.pid) : '', CFG.dist ? Math.round(b.d) + 'm' : ''].filter(Boolean).join('  ');
+      const label = [CFG.name ? (p.bot ? 'BOT' : '#' + p.pid) : '',
+        CFG.hpNum && typeof p.hp === 'number' && !p.bot ? Math.round(clamp(p.hp, 0, 100)) + 'hp' : '',
+        CFG.dist ? Math.round(b.d) + 'm' : ''].filter(Boolean).join('  ');
       cx.font = '600 11px ui-monospace,monospace'; cx.textAlign = 'center';
       cx.lineWidth = 3; cx.strokeStyle = 'rgba(0,0,0,.8)';
       cx.strokeText(label, b.x + b.w / 2, b.y - 4);
@@ -744,6 +747,35 @@
       cx.beginPath(); cx.moveTo(window.innerWidth / 2, window.innerHeight); cx.lineTo(b.x + b.w / 2, b.y + b.h); cx.stroke();
       cx.globalAlpha = CFG.espAlpha;
     }
+  }
+
+  // radar: own yaw points up, 1 px ~ 1.25 m, 74 m range. Same data the ESP uses, no extra reads.
+  function drawRadar() {
+    if (!S.me || !CFG.radar) return;
+    const R = 62, cxr = 74, cyr = window.innerHeight - 84;
+    cx.save();
+    cx.globalAlpha = 0.9;
+    cx.beginPath(); cx.arc(cxr, cyr, R, 0, 7);
+    cx.fillStyle = 'rgba(6,14,12,.55)'; cx.fill();
+    cx.strokeStyle = 'rgba(126,240,192,.35)'; cx.lineWidth = 1; cx.stroke();
+    cx.beginPath(); cx.moveTo(cxr, cyr - R); cx.lineTo(cxr, cyr + R); cx.moveTo(cxr - R, cyr); cx.lineTo(cxr + R, cyr); cx.stroke();
+    const cy = Math.cos(S.me.yaw), sy = Math.sin(S.me.yaw);
+    const put = (p, col, r) => {
+      const dx = p.x - S.me.x, dz = p.z - S.me.z;
+      if (Math.hypot(dx, dz) > 74) return;
+      const ex = dx * cy - dz * sy, ez = dx * sy + dz * cy;   // rotate into view space
+      cx.beginPath(); cx.arc(cxr + ex * (R / 74), cyr - ez * (R / 74), r, 0, 7);
+      cx.fillStyle = col; cx.fill();
+    };
+    for (const p of S.players.values()) {
+      if (p.flags & FLAG.DEAD) continue;
+      const mate = S.myTeam >= 0 && p.team === S.myTeam;
+      if (mate && !CFG.espMates) continue;
+      put(p, mate ? COL.mate : COL.enemy, 2.6);
+    }
+    if (CFG.espBots) for (const b of S.bots.values()) put(b, COL.bot, 2);
+    cx.beginPath(); cx.arc(cxr, cyr, 2.4, 0, 7); cx.fillStyle = '#7ef0c0'; cx.fill();
+    cx.restore();
   }
 
   function drawFov(vb) {
@@ -831,6 +863,7 @@
     row('labels', 'name'); row('distance', 'dist'); row('head dot', 'head');
     row('tracers', 'line'); row('show mates', 'espMates'); row('bots', 'espBots');
     row('bone head', 'boneAim'); row('humanize', 'humanize'); row('auto disarm', 'autoDisarm');
+    row('radar', 'radar'); row('hp number', 'hpNum');
     row('range m', { k: 'maxDist', min: 20, max: 500, step: 10 }, 'range');
     sep('AIM');
     row('enabled', 'aim');
