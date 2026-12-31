@@ -28,7 +28,7 @@
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
       radar: true, tracers: false, teamCheck: true,
-      aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
+      aim: true, aimHead: true, anyAimHead: true, headBias: 0.18, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
       infAmmo: false, noReload: false, noRecoil: true, lead: true, __v: 7
     },
@@ -440,7 +440,8 @@
   // the exact point a shot should land on
   function aimPoint(row, rigIn) {
     const rig = rigIn || rigFor(row);
-    const hh = clamp(S.settings.headHeight, 0, 1);
+    // bias the point up inside the skull: a shot that lands slightly high still counts as a head
+    const hh = clamp(S.settings.headHeight + clamp(S.settings.headBias, 0, 0.6) * 0.6, 0, 0.99);
     const crouch = !!(row.flags & FLAG.CROUCH);
     const minY = row.y + (crouch ? 0.75 : 1.05);          // never aim at shins
     if (rig && rig[1]) {
@@ -567,6 +568,20 @@
       if (score < bestScore) { bestScore = score; best = { e, d, off, tx, tz }; }
     }
 
+    // body aim still has to end on the head: if nothing passed the head cone, look at the chest
+    // centre inside a narrow cone and take that body's skull anyway
+    if (!best && S.settings.anyAimHead) {
+      for (const e of list) {
+        const bx = e.x - eye[0], by = (e.y + 1.25) - eye[1], bz = e.z - eye[2];
+        const bd = Math.hypot(bx, by, bz);
+        if (!(bd > 0.6) || bd > S.settings.fireRange) continue;
+        if ((fx * bx + fy * by + fz * bz) / bd < Math.cos(30 * D2R)) continue;
+        const score = bd;
+        if (score < bestScore) { bestScore = score; best = { e, d: bd, off: 0, tx: e.hx, tz: e.hz, body: true }; }
+      }
+      if (best) { inFov++; S.bodyAim = true; }
+    }
+
     if (!best) {
       S.stick.pid = null;
       S.reason = inFov === 0 ? 'out of fov (' + S.settings.aimFov + '°)' : 'out of range';
@@ -592,7 +607,8 @@
     return {
       yaw: baseYaw + dYaw * k,
       pitch: clamp(basePitch + dPitch * k, -1.54, 1.54),
-      eye, pid: best.e.pid, head: S.settings.aimHead && best.e.bone,
+      eye, pid: best.e.pid, head: !!(S.settings.aimHead && (best.e.bone || best.body)),
+      body: !!best.body,
       dist: best.d, off: best.off, lead: S.settings.lead ? +(best.tx - best.e.hx).toFixed(2) : 0
     };
   }
