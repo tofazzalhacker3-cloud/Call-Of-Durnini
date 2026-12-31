@@ -55,7 +55,8 @@
     recoil: {}, lastShot: null, shotIdx: 0, lastGun: -1, lastShotAt: 0,
     compP: 0, compY: 0, compHold: 0,
     lastAs: null, lastAm: null, fireSrc: 'none', reason: 'standby', teamGuess: false, eye: [0, 1.55, 0], types: {},
-    targets: new Map()          // pid -> last time we locked it (for hit inference)
+    targets: new Map(),         // pid -> last time we locked it (for hit inference)
+    inSeen: 0, actSeen: 0, snapAt: 0, lastAimAt: 0, lastAimPid: null
   };
 
   // wire model
@@ -256,6 +257,8 @@
     S.types = S.types || {};
     S.types[arr[0]] = (S.types[arr[0]] || 0) + 1;
 
+    if (arr[0] === 'in' && Array.isArray(arr[1])) { S.inSeen++; S.actSeen = S.actSeen; }
+    if (arr[0] === 'act') S.actSeen++;
     if (arr[0] === 'in' && Array.isArray(arr[1])) {
       const p = arr[1];
       const yaw = +p[3], pitch = +p[4];
@@ -534,6 +537,7 @@
     }
     if (!best) { S.reason = seen ? 'out of fov (' + S.settings.aimFov + '°)' : 'out of range'; return null; }
     S.reason = 'locked';
+    S.lastAimPid = best.pid; S.lastAimAt = nowMs();
     const dx = best.tx - eye[0], dy = best.e.hy - eye[1], dz = best.tz - eye[2];
     const wantYaw = Math.atan2(-dx, -dz), wantPitch = Math.atan2(dy, Math.hypot(dx, dz));
     // the aimlock lives inside the aimbot: it follows while idle and snaps the moment you fire
@@ -556,9 +560,40 @@
       return !!(o.camera || o.remotes || typeof o.tryFire === 'function' || typeof o.aims === 'function');
     } catch (e) { return false; }
   }
+  function scanForCtl(o, depth) {
+    if (!o || typeof o !== 'object' || depth <= 0) return null;
+    let n = 0;
+    for (const k in o) {
+      if (n++ > 260) break;
+      let v;
+      try { v = o[k]; } catch (e) { continue; }
+      if (!v || typeof v !== 'object') continue;
+      if (looksLikeCtl(v)) return v;
+      if (v.current && looksLikeCtl(v.current)) return v.current;
+      if (v.game && looksLikeCtl(v.game)) return v.game;
+      if (v.state && looksLikeCtl(v.state)) return v.state;
+    }
+    return null;
+  }
   function findCtl() {
-    if (ctl || nowMs() - ctlAt < 2000 || ctlTries > 40) return ctl;
+    if (ctl || nowMs() - ctlAt < 2000) return ctl;
     ctlAt = nowMs(); ctlTries++;
+    // a) the scene graph sits directly above the camera we already track
+    try {
+      for (const camObj of R.cams.keys()) {
+        let o = camObj, up = 0;
+        while (o && up++ < 14) {
+          const hit = scanForCtl(o, 1);
+          if (hit) { ctl = hit; break; }
+          o = o.parent;
+        }
+        if (ctl) break;
+      }
+    } catch (e) {}
+    // b) plain globals: game, app, state, engine - whatever the bundle attached
+    if (!ctl) { try { const hit = scanForCtl(window, 1); if (hit) ctl = hit; } catch (e) {} }
+    if (ctl) { S.source = 'ctl'; return ctl; }
+    if (ctlTries > 40) return ctl;
     try {
       const roots = [];
       const el = document.getElementById('root') || document.body;
@@ -760,6 +795,24 @@
   }
 
   // ============================================================ telemetry bridge (panel contract)
+  function verdict() {
+    if (S.guard) return 'GUARD — ' + S.guard;
+    if (!S.settings.aim) return 'AIM বন্ধ — প্যানেলে AIM চাপো';
+    if (!W.snapN) return 'সার্ভার snapshot আসছে না — ম্যাচে ঢোকো';
+    if (W.you < 0) return 'নিজের pid পাওয়া যায়নি — respawn পর্যন্ত অপেক্ষা';
+    const list = enemies();
+    if (!list.length) {
+      const others = W.rows.size - (W.you >= 0 ? 1 : 0);
+      if (!others) return 'কেউ রো-তে নেই';
+      return 'শত্রু ০ — সবাই mate ফিল্টারে বাদ (' + W.rows.size + ' row)';
+    }
+    const e = list[0];
+    const d = Math.hypot(e.x - S.eye[0], e.z - S.eye[2]);
+    if (d > S.settings.fireRange) return 'শত্রু ' + Math.round(d) + 'm — Range বাড়াও (' + S.settings.fireRange + 'm)';
+    if (!S.inSeen && !S.actSeen) return 'ইনপুট ফ্রেম নেই — নিজে পাঠাচ্ছে (inj ' + (S.stats.inject || 0) + ')';
+    return 'LOCKED pid ' + (S.lastAimPid == null ? e.pid : S.lastAimPid) + ' · ' + Math.round(d) + 'm';
+  }
+
   function post() {
     const st = S.stats;
     try {
@@ -774,6 +827,7 @@
         comp: st.comp, reason: S.guard ? 'guard' : (!S.settings.aim ? 'aim off' : (S.reason === 'aim off' ? 'standby' : S.reason)), fireSrc: S.fireSrc,
         teamGuess: S.teamGuess, src: (st.inLock || st.locks || st.ctlAim) ? (ctl ? 'ctl' : 'wire') : (ctl ? 'ctl' : 'idle'),
         you: W.you, rows: W.rows.size, side: mySide(), mates: W.mates.size,
+        inSeen: S.inSeen || 0, actSeen: S.actSeen || 0, verdict: verdict(),
         locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0
       } }));
       const vb = viewBasis();
@@ -800,7 +854,7 @@
     S, W, R,
     feed: (obj) => onInbound('42' + JSON.stringify(obj)),
     send: (obj) => onOutbound('42' + JSON.stringify(obj)),
-    enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim,
+    enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim, verdict,
     _attachCtl: (o) => { ctl = o; },
     _setSock: (o) => { sock = o; },
     keepAlive,
@@ -900,7 +954,7 @@
   let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>v4</em><span id="dvp-min">—</span></div>
    <div id="dvp-b"><div class="st"><span>src <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span>you <b id="dvp-you">—</b></span><span id="dvp-lock">idle</span></div>
    <div class="st"><span>hp <b id="dvp-hp">—</b></span><span>ammo <b id="dvp-am">—</b></span><span>host <b id="dvp-sa">—</b></span></div>
-   <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>draws <b id="dvp-dr">0</b></span></div>`;
+   <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>in/act <b id="dvp-ia">0/0</b></span></div>\n   <div class="n" id="dvp-verdict" style="color:#ffd23f;margin-top:2px"></div>`;
   for (const [grp, rows] of T) {
     html += `<div class="g">${grp}</div>`;
     for (const [k, label] of rows) html += `<div class="r" data-k="${k}"><span>${label}</span><span class="sw"></span></div>`;
@@ -1045,7 +1099,8 @@
     t('dvp-sa', Number.isFinite(d.serverAmmo) ? d.serverAmmo : '—');
     t('dvp-sh', d.shots || 0);
     t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
-    t('dvp-dr', d.draws || 0);
+    t('dvp-ia', (d.inSeen || 0) + '/' + (d.actSeen || 0));
+    t('dvp-verdict', d.verdict || '');
     const lk = el.querySelector('#dvp-lock');
     lk.textContent = d.locked ? 'LOCKED' : (d.reason || 'no target');
     lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';

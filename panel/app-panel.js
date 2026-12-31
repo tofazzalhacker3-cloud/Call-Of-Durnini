@@ -89,7 +89,7 @@
   let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>v4</em><span id="dvp-min">—</span></div>
    <div id="dvp-b"><div class="st"><span>src <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span>you <b id="dvp-you">—</b></span><span id="dvp-lock">idle</span></div>
    <div class="st"><span>hp <b id="dvp-hp">—</b></span><span>ammo <b id="dvp-am">—</b></span><span>host <b id="dvp-sa">—</b></span></div>
-   <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>draws <b id="dvp-dr">0</b></span></div>`;
+   <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>in/act <b id="dvp-ia">0/0</b></span></div>\n   <div class="n" id="dvp-verdict" style="color:#ffd23f;margin-top:2px"></div>`;
   for (const [grp, rows] of T) {
     html += `<div class="g">${grp}</div>`;
     for (const [k, label] of rows) html += `<div class="r" data-k="${k}"><span>${label}</span><span class="sw"></span></div>`;
@@ -234,7 +234,8 @@
     t('dvp-sa', Number.isFinite(d.serverAmmo) ? d.serverAmmo : '—');
     t('dvp-sh', d.shots || 0);
     t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
-    t('dvp-dr', d.draws || 0);
+    t('dvp-ia', (d.inSeen || 0) + '/' + (d.actSeen || 0));
+    t('dvp-verdict', d.verdict || '');
     const lk = el.querySelector('#dvp-lock');
     lk.textContent = d.locked ? 'LOCKED' : (d.reason || 'no target');
     lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';
