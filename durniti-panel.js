@@ -151,7 +151,9 @@
       if (S.stats.serverAmmo !== null) S.lastAm = S.stats.serverAmmo;
     }
 
-    const prevRows = new Map(W.rows);
+    const prevRows = W.prevRows || (W.prevRows = new Map());
+    prevRows.clear();
+    for (const kv of W.rows) prevRows.set(kv[0], kv[1]);
     W.rows.clear();
     if (Array.isArray(s.p)) {
       for (const r of s.p) {
@@ -241,6 +243,8 @@
   // ============================================================ outbound wire: aim
   function onOutbound(str, ws) {
     S.stats.outSeen = (S.stats.outSeen || 0) + 1;
+    // Fast reject: most outbound socket frames are pings/voice/room ops, not in/act.
+    if (str.indexOf('"in"') < 0 && str.indexOf('"act"') < 0) return str;
     const lead = (str.charCodeAt(0) === 91) ? 0 : 2;    // bare "[" vs "42["
     let arr;
     try { arr = JSON.parse(str.slice(lead)); } catch (e) { return str; }
@@ -339,17 +343,22 @@
         for (const b of bases) wrap(b);
       }).catch(e => { done = false; R.path = 'fail:' + e.message; });
     };
+    let lastSample = 0;
     const wrap = base => {
       const orig = base.prototype.updateMatrixWorld;
       if (typeof orig !== 'function' || orig.__durniti) return;
       const wrapped = function (force) {
         const r = orig.call(this, force);
+        // Three.js calls updateMatrixWorld for EVERY mesh/bone every frame (often 1000+).
+        // Sample the transforms at ~25 Hz instead of doing Map/regex work 60x per object.
+        const t = nowMs();
+        if (t - lastSample < 40) return r;
+        lastSample = t;
         try {
           if (this.isPerspectiveCamera) {
             R.camCalls++;
             const m = this.matrixWorld.elements;
             const cand = { px: m[12], py: m[13], pz: m[14], rx: m[0], ry: m[1], rz: m[2], ux: m[4], uy: m[5], uz: m[6], fx: -m[8], fy: -m[9], fz: -m[10], fov: this.fov, aspect: this.aspect, zoom: this.zoom || 1 };
-            const t = nowMs();
             R.cams.set(this, { c: cand, at: t });
             if (R.cams.size > 6) { let old = null, ot = Infinity; for (const [k, v] of R.cams) if (v.at < ot) { ot = v.at; old = k; } if (old) R.cams.delete(old); }
             R.cam = cand; R.camAt = t; R.path = 'three'; S.camReady = true;
@@ -358,8 +367,8 @@
             if (k === undefined) { k = boneKind(this.name); R.boneKind.set(this, k); }
             if (k) {
               const m = this.matrixWorld.elements;
-              R.bones.set(this.uuid, { k, x: m[12], y: m[13], z: m[14], at: nowMs() });
-              if (R.bones.size > 200) for (const [kk, vv] of R.bones) if (nowMs() - vv.at > 500) R.bones.delete(kk);
+              R.bones.set(this.uuid, { k, x: m[12], y: m[13], z: m[14], at: t });
+              if (R.bones.size > 140) for (const [kk, vv] of R.bones) if (t - vv.at > 400) R.bones.delete(kk);
             }
           }
         } catch (e) {}
@@ -424,15 +433,35 @@
   }
 
   // ============================================================ skeleton + targets
+  // Spatial hash: bucket bones by 2m (x,z) cell so each enemy checks ~a dozen bones instead
+  // of all 140 on every aimFor()/drawPhase() call (aimFor runs on every in/act frame).
+  let boneGrid = new Map(), boneGridAt = 0;
+  function rebuildBoneGrid(t) {
+    boneGrid.clear();
+    for (const b of R.bones.values()) {
+      if (t - b.at > 400) continue;
+      const key = (Math.round(b.x / 2) << 10) ^ Math.round(b.z / 2);
+      let cell = boneGrid.get(key);
+      if (!cell) boneGrid.set(key, (cell = []));
+      cell.push(b);
+    }
+    boneGridAt = t;
+  }
   function rigFor(row) {
     if (!R.bones.size) return null;
-    const t = nowMs(), out = {};
-    for (const b of R.bones.values()) {
-      if (t - b.at > 320) continue;
-      if (Math.hypot(b.x - row.x, b.z - row.z) > 1.5) continue;
-      if (Math.abs(b.y - row.y) > 2.6) continue;
-      const cur = out[b.k];
-      if (!cur || Math.abs(b.y - row.y) < Math.abs(cur.y - row.y)) out[b.k] = b;
+    const t = nowMs();
+    if (t - boneGridAt > 80) rebuildBoneGrid(t);
+    const gx = Math.round(row.x / 2), gz = Math.round(row.z / 2), out = {};
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+      const cell = boneGrid.get(((gx + dx) << 10) ^ (gz + dz));
+      if (!cell) continue;
+      for (const b of cell) {
+        const ddx = b.x - row.x, ddz = b.z - row.z;
+        if (ddx * ddx + ddz * ddz > 2.25) continue;
+        if (Math.abs(b.y - row.y) > 2.6) continue;
+        const cur = out[b.k];
+        if (!cur || Math.abs(b.y - row.y) < Math.abs(cur.y - row.y)) out[b.k] = b;
+      }
     }
     return out[1] ? out : null;
   }
@@ -485,7 +514,12 @@
     return v;
   }
 
+  let enemyCache = { snap: -1, at: 0, list: [] };
   function enemies() {
+    const t = nowMs();
+    // aimFor is called 100+ times/sec (rAF + every in/act packet); snapshots arrive ~20 Hz.
+    // Reuse the target list between snapshots instead of rebuilding it every call.
+    if (enemyCache.snap === W.snapN && t - enemyCache.at < 120) return enemyCache.list;
     const out = [];
     const my = mySide();
     // remember every pid ever seen on our side: a mate whose team field drops out stays hidden
@@ -521,6 +555,7 @@
       };
       out.push(obj);
     }
+    enemyCache = { snap: W.snapN, at: t, list: out };
     return out;
   }
 
@@ -614,7 +649,7 @@
     if (!o || typeof o !== 'object' || depth <= 0) return null;
     const seen = new Set(), q = [o];
     let objs = 0;
-    while (q.length && objs < 250) {
+    while (q.length && objs < 60) {
       const cur = q.shift();
       if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
       seen.add(cur); objs++;
@@ -625,7 +660,7 @@
       if (depth > 1) {
         let n = 0;
         for (const k in cur) {
-          if (n++ > 60) break;
+          if (n++ > 24) break;
           let v;
           try { v = cur[k]; } catch (e) { continue; }
           if (v && typeof v === 'object') q.push(v);
@@ -662,7 +697,8 @@
         const stack = [];
         for (const k of keys) { stack.push(el[k]); if (el[k]?.stateNode?.current) stack.push(el[k].stateNode.current); }
         let n = 0;
-        while (stack.length && n++ < 12000) {
+        const deadline = nowMs() + 250;
+        while (stack.length && n++ < 2000 && nowMs() < deadline) {
           const f = stack.pop();
           if (!f || typeof f !== 'object') continue;
           // the new bundle's X0(p) setter keeps the controller inside a hook's memoizedState
@@ -744,11 +780,15 @@
   }
   addEventListener('resize', () => {
     sceneW = innerWidth; sceneH = innerHeight;
-    if (canvas) { canvas.width = Math.max(1, Math.floor(innerWidth * (devicePixelRatio || 1))); canvas.height = Math.max(1, Math.floor(innerHeight * (devicePixelRatio || 1))); if (octx) { octx.setTransform(1, 0, 0, 1, 0, 0); octx.scale(devicePixelRatio || 1, devicePixelRatio || 1); } }
+    if (canvas) { const dpr = Math.min(devicePixelRatio || 1, 1.5); canvas.width = Math.max(1, Math.floor(innerWidth * dpr)); canvas.height = Math.max(1, Math.floor(innerHeight * dpr)); if (octx) { octx.setTransform(1, 0, 0, 1, 0, 0); octx.scale(dpr, dpr); } }
   }, { passive: true });
 
+  let lastDraw = 0;
   function drawPhase() {
     S.stats.frames++;
+    const t = nowMs();
+    if (t - lastDraw < 32) return;        // 30 Hz ESP is visually smooth, halves canvas fill cost
+    lastDraw = t;
     mountOverlay();
     if (document.fullscreenElement && canvas && canvas.parentNode !== document.fullscreenElement) {
       try { document.fullscreenElement.appendChild(canvas); } catch (e) {}
