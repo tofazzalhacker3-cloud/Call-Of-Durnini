@@ -36,84 +36,138 @@
 
   const css = document.createElement('style');
   css.textContent = `
-#dvp{position:fixed;right:10px;top:calc(10px + env(safe-area-inset-top,0px));width:216px;z-index:2147483646;
- font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#d8fff0;background:rgba(5,16,11,.93);
- border:1px solid #1d5b40;border-radius:12px;box-shadow:0 10px 34px rgba(0,0,0,.6);user-select:none;
- -webkit-user-select:none;touch-action:manipulation}
-#dvp-h{display:flex;align-items:center;gap:7px;padding:9px 10px;border-bottom:1px solid #14402d;cursor:pointer}
-#dvp.min #dvp-h{border-bottom:0}
-#dvp-h b{font-weight:700;letter-spacing:.08em;font-size:11px}
-#dvp-h em{color:#39d98a;font-style:normal;font-weight:700;font-size:10px}
-#dvp-dot{width:8px;height:8px;border-radius:50%;background:#5b6b62;flex:0 0 auto}
-#dvp-dot.on{background:#39d98a;box-shadow:0 0 9px #39d98a}
-#dvp-min{margin-left:auto;color:#7fe0b5;font-size:15px;padding:0 6px}
-#dvp-b{max-height:62vh;overflow:auto;-webkit-overflow-scrolling:touch;padding:8px 10px 10px}
-#dvp.min #dvp-b{display:none}
-#dvp .g{color:#4fb98a;font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;margin:9px 0 5px}
-#dvp .r{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 2px;min-height:34px}
-#dvp .sw{width:38px;height:21px;border-radius:11px;background:#20342a;border:1px solid #2f5a45;position:relative;flex:0 0 auto}
-#dvp .sw:after{content:'';position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#89a99a;transition:transform .14s}
-#dvp .r.on .sw{background:#1c6b45;border-color:#39d98a}
-#dvp .r.on .sw:after{transform:translateX(17px);background:#d8fff0}
-#dvp .st{display:flex;gap:7px;flex-wrap:wrap;color:#8fd9b8;font-size:10px;margin:2px 0 4px}
-#dvp .st b{color:#fff}
-#dvp input[type=range]{width:100%;height:26px;-webkit-appearance:none;background:transparent}
-#dvp input[type=range]::-webkit-slider-runnable-track{height:4px;background:#1b3a2c;border-radius:2px}
-#dvp input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:19px;height:19px;border-radius:50%;background:#39d98a;margin-top:-7px}
-#dvp .q{display:flex;gap:6px;margin-top:9px}
-#dvp .q button{flex:1;min-height:38px;border-radius:9px;border:1px solid #2f5a45;background:#0d271b;color:#d8fff0;font:inherit;font-size:11px}
-#dvp .q button.on{background:#1c6b45;border-color:#39d98a;color:#fff}
-#dvp .n{color:#78b497;font-size:10px;line-height:1.5;margin-top:6px}
-#dvp .w{color:#ffb3ac}
-#dvp-fab{position:fixed;left:8px;top:44%;width:42px;height:42px;border-radius:50%;z-index:2147483645;
- display:flex;align-items:center;justify-content:center;font:700 15px/1 ui-monospace,monospace;color:#c9ffe6;
- background:rgba(5,16,11,.88);border:1px solid #1d5b40;box-shadow:0 6px 18px rgba(0,0,0,.55);
+#dvp{position:fixed;right:12px;top:calc(12px + env(safe-area-inset-top,0px));width:266px;z-index:2147483646;
+ font:13px/1.45 system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif;color:#e8fff5;
+ background:linear-gradient(180deg,rgba(13,24,19,.97),rgba(8,15,12,.97));
+ border:1px solid rgba(57,217,138,.22);border-radius:16px;
+ box-shadow:0 18px 50px rgba(0,0,0,.62),inset 0 1px 0 rgba(255,255,255,.05);
+ -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+ user-select:none;-webkit-user-select:none;touch-action:manipulation;overflow:hidden}
+#dvp-h{display:flex;align-items:center;gap:10px;padding:12px 13px;cursor:pointer}
+#dvp-h .ttl{display:flex;flex-direction:column;line-height:1.2;min-width:0}
+#dvp-h b{font-size:12px;font-weight:700;letter-spacing:.18em}
+#dvp-h i{font-style:normal;font-size:10.5px;color:#7fae9b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:172px}
+#dvp-dot{width:9px;height:9px;border-radius:50%;background:#3c5348;flex:0 0 auto;transition:background .2s,box-shadow .2s}
+#dvp-dot.on{background:#39d98a;box-shadow:0 0 10px rgba(57,217,138,.85)}
+#dvp-min{margin-left:auto;width:23px;height:23px;flex:0 0 auto;display:flex;align-items:center;justify-content:center;
+ border-radius:8px;background:rgba(255,255,255,.07);color:#b6e6d1;font-size:14px;line-height:1}
+#dvp-b{max-height:66vh;overflow:auto;padding:0 12px 12px;-webkit-overflow-scrolling:touch}
+#dvp-b::-webkit-scrollbar{width:6px}
+#dvp-b::-webkit-scrollbar-thumb{background:rgba(57,217,138,.25);border-radius:3px}
+#dvp .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin:0 0 9px}
+#dvp .pill{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.05);border-radius:11px;padding:7px 4px;text-align:center}
+#dvp .pill s{display:block;text-decoration:none;font-size:9px;letter-spacing:.11em;text-transform:uppercase;color:#77a594;margin-bottom:1px}
+#dvp .pill b{font-size:14px;font-weight:700;color:#fff}
+#dvp-verdict{font-size:11px;color:#ffd23f;background:rgba(255,210,63,.07);border:1px solid rgba(255,210,63,.16);
+ border-radius:10px;padding:6px 9px;margin-bottom:6px}
+#dvp .g{font-size:9.5px;letter-spacing:.17em;text-transform:uppercase;color:#5f9b83;font-weight:600;margin:11px 2px 3px}
+#dvp .r{display:flex;align-items:center;gap:10px;padding:8px 2px;border-top:1px solid rgba(255,255,255,.05)}
+#dvp .g+.r{border-top:0}
+#dvp .r .lb{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+#dvp .r .lb b{font-weight:500;font-size:12.5px;color:#dff7ec}
+#dvp .r .lb s{text-decoration:none;font-size:10.5px;color:#6d9a89;line-height:1.3}
+#dvp .sw{width:40px;height:23px;border-radius:12px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.09);
+ position:relative;flex:0 0 auto;transition:background .16s,border-color .16s}
+#dvp .sw:after{content:'';position:absolute;top:2px;left:2px;width:17px;height:17px;border-radius:50%;
+ background:#93b3a5;transition:transform .16s,background .16s}
+#dvp .r.on .sw{background:linear-gradient(180deg,#2bd07f,#189f5d);border-color:#39d98a}
+#dvp .r.on .sw:after{transform:translateX(17px);background:#fff}
+#dvp .sl{padding:9px 2px 3px;border-top:1px solid rgba(255,255,255,.05)}
+#dvp .sl .hd{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;color:#dff7ec}
+#dvp .sl .hd em{font-style:normal;font-size:11px;font-weight:600;color:#8be3ba;background:rgba(57,217,138,.13);
+ border-radius:7px;padding:1px 8px;min-width:38px;text-align:center}
+#dvp input[type=range]{width:100%;height:24px;-webkit-appearance:none;appearance:none;background:transparent;outline:none}
+#dvp input[type=range]::-webkit-slider-runnable-track{height:5px;border-radius:3px;background:rgba(255,255,255,.13)}
+#dvp input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:17px;height:17px;border-radius:50%;
+ background:#39d98a;margin-top:-6px;box-shadow:0 1px 5px rgba(0,0,0,.45)}
+#dvp input[type=range]::-moz-range-track{height:5px;border-radius:3px;background:rgba(255,255,255,.13)}
+#dvp input[type=range]::-moz-range-thumb{width:17px;height:17px;border:0;border-radius:50%;background:#39d98a}
+#dvp .foot{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:10px;color:#6d9a89;margin-top:10px;padding-top:8px;
+ border-top:1px solid rgba(255,255,255,.06)}
+#dvp .foot b{color:#bfe9d6;font-weight:600}
+#dvp .made{margin-top:5px;font-size:10px;color:#5f8d7b;border:0;padding:0}
+#dvp .made b{color:#39d98a}
+#dvp-note{font-size:10.5px;color:#7fae9b;margin-top:6px}
+#dvp-note .w{color:#ffb3ac}
+#dvp-fab{position:fixed;left:8px;top:44%;width:46px;height:46px;border-radius:50%;z-index:2147483645;
+ display:flex;align-items:center;justify-content:center;font:700 15px/1 system-ui,sans-serif;color:#c9ffe6;
+ background:linear-gradient(180deg,rgba(13,24,19,.95),rgba(8,15,12,.95));
+ border:1px solid rgba(57,217,138,.3);box-shadow:0 8px 22px rgba(0,0,0,.55);
  user-select:none;-webkit-user-select:none;touch-action:none}
-#dvp-fab.on{border-color:#39d98a;color:#fff;box-shadow:0 0 14px rgba(57,217,138,.45)}
-#dvp-fab i{position:absolute;right:3px;top:3px;width:8px;height:8px;border-radius:50%;background:#5b6b62}
+#dvp-fab.on{border-color:#39d98a;color:#fff;box-shadow:0 0 16px rgba(57,217,138,.45)}
+#dvp-fab i{position:absolute;right:4px;top:4px;width:8px;height:8px;border-radius:50%;background:#3c5348}
 #dvp-fab.on i{background:#39d98a;box-shadow:0 0 8px #39d98a}
 `;
   (document.head || document.documentElement).appendChild(css);
 
+  // friendly names only: no product jargon in the panel
   const T = [
-    ['ESP', [['esp', 'ESP overlay'], ['box', 'Boxes'], ['health', 'Health bars'], ['name', 'Names'],
-      ['dist', 'Distance'], ['skeleton', 'Skeleton'], ['radar', 'Radar'], ['teamCheck', 'Hide mates']]],
-    ['AIMBOT', [['aim', 'Aimbot + aimlock'], ['aimHead', 'Skull, not chest'], ['anyAimHead', 'Body shot → head'],
-      ['autoKill', 'Auto kill (no fire)']]],
-    ['RECOIL', [['noRecoil', 'No recoil'], ['lead', 'Lead moving targets']]],
-    ['AMMO', [['infAmmo', 'Pin magazine'], ['noReload', 'No reload']]]
+    ['Visuals', [
+      ['esp', 'See enemies', 'Highlight players through walls'],
+      ['box', 'Boxes', 'Frame around each enemy'],
+      ['health', 'Health bar', 'How much HP they have left'],
+      ['name', 'Names', 'Name on the tag'],
+      ['dist', 'Distance', 'Metres to the enemy'],
+      ['skeleton', 'Bones', 'Skeleton lines on the body'],
+      ['radar', 'Mini radar', 'Nearby enemies in the corner'],
+      ['teamCheck', 'Only enemies', 'Teammates stay hidden']
+    ]],
+    ['Aim', [
+      ['aim', 'Aim assist', 'Locks on while you shoot'],
+      ['aimHead', 'Head shots', 'Always lands on the skull'],
+      ['anyAimHead', 'Chest counts as head', 'Body shots snap up to the head'],
+      ['autoKill', 'Hands-free kills', 'Fires by itself at anyone in front']
+    ]],
+    ['Recoil', [
+      ['noRecoil', 'No recoil', 'The gun stays on target'],
+      ['lead', 'Follow runners', 'Aims ahead of moving targets']
+    ]],
+    ['Ammo', [
+      ['infAmmo', 'Endless ammo', 'Keeps the magazine full'],
+      ['noReload', 'No reload', 'Skips the reload wait']
+    ]]
   ];
   const SL = [
-    ['headHeight', 'Aim height', 0, 100, 1, (v) => v + '%', (v) => v / 100, (v) => v * 100],
-    ['aimFov', 'Aim FOV °', 5, 180, 5, (v) => v + '°', (v) => v, (v) => v],
+    ['headHeight', 'Where it hits', 0, 100, 1, (v) => v + '%', (v) => v / 100, (v) => v * 100],
     ['aimSmooth', 'Snap speed', 5, 100, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
-    ['headBias', 'Head bias', 0, 60, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
-    ['fireRange', 'Range m', 20, 500, 10, (v) => v + 'm', (v) => v, (v) => v],
-    ['fireHold', 'Lock hold ms', 80, 900, 20, (v) => v + 'ms', (v) => v, (v) => v],
-    ['autoKillRate', 'Auto kill rate', 60, 500, 10, (v) => v + 'ms', (v) => v, (v) => v]
+    ['aimFov', 'Aim window', 5, 180, 5, (v) => v + '°', (v) => v, (v) => v],
+    ['headBias', 'Head offset', 0, 60, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
+    ['fireRange', 'Max distance', 20, 500, 10, (v) => v + 'm', (v) => v, (v) => v],
+    ['fireHold', 'Lock hold', 80, 900, 20, (v) => v + 'ms', (v) => v, (v) => v],
+    ['autoKillRate', 'Firing pace', 60, 500, 10, (v) => v + 'ms', (v) => v, (v) => v]
   ];
 
   const el = document.createElement('div');
   el.id = 'dvp';
-  let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>v4</em><span id="dvp-min">—</span></div>
-   <div id="dvp-b"><div class="st"><span>src <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span>you <b id="dvp-you">—</b></span><span id="dvp-lock">idle</span></div>
-   <div class="st"><span>hp <b id="dvp-hp">—</b></span><span>ammo <b id="dvp-am">—</b></span><span>host <b id="dvp-sa">—</b></span></div>
-   <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>in/act <b id="dvp-ia">0/0</b></span></div>\n   <div class="n" id="dvp-verdict" style="color:#ffd23f;margin-top:2px"></div>`;
+  let html = `<div id="dvp-h"><span id="dvp-dot"></span>
+     <div class="ttl"><b>DURNITI</b><i id="dvp-lock">starting…</i></div>
+     <span id="dvp-min">—</span></div>
+   <div id="dvp-b">
+     <div class="stats">
+       <div class="pill"><s>Enemies</s><b id="dvp-en">0</b></div>
+       <div class="pill"><s>Health</s><b id="dvp-hp">—</b></div>
+       <div class="pill"><s>Ammo</s><b id="dvp-am">—</b></div>
+     </div>
+     <div id="dvp-verdict">connecting…</div>`;
   for (const [grp, rows] of T) {
     html += `<div class="g">${grp}</div>`;
-    for (const [k, label] of rows) html += `<div class="r" data-k="${k}"><span>${label}</span><span class="sw"></span></div>`;
+    for (const [k, label, hint] of rows) {
+      html += `<div class="r" data-k="${k}"><span class="lb"><b>${label}</b><s>${hint}</s></span><span class="sw"></span></div>`;
+    }
   }
-  html += '<div class="g">TUNE</div>';
+  html += '<div class="g">Fine tuning</div>';
   for (const [k, label, mn, mx, st, fmt] of SL) {
     const val = Math.round((k === 'headHeight' || k === 'aimSmooth' ? S.settings[k] * 100 : S.settings[k]));
-    html += `<div><span style="color:#9fd9bf">${label} <b id="v-${k}">${fmt(val)}</b></span>
+    html += `<div class="sl"><div class="hd"><span>${label}</span><em id="v-${k}">${fmt(val)}</em></div>
       <input type="range" data-s="${k}" min="${mn}" max="${mx}" step="${st}" value="${val}"></div>`;
   }
-  html += `<div class="q"><button data-q="aim">AIM</button><button data-q="esp">ESP</button><button data-q="noRecoil">NR</button></div>
-   <div class="n" id="dvp-note"></div>
-   <div class="n">Aim height 0% = jaw bone, 55% = skull centre (headshot), 100% = crown. Ammo pin is
-     client-side only: if <b>host</b> drops to 0 and kills stop, the server is validating.</div>
-   <div class="n" id="dvp-dev" style="color:#6fc79b;letter-spacing:.04em;border-top:1px solid #14402d;padding-top:7px">Developer: <b style="color:#39d98a">Tofazzal Hossain</b></div>`;
+  html += `<div class="foot">
+      <span>link <b id="dvp-src">—</b></span><span>you <b id="dvp-you">—</b></span>
+      <span>mag <b id="dvp-sa">—</b></span><span>shots <b id="dvp-sh">0</b></span>
+      <span>heads <b id="dvp-hd">0</b></span><span>sync <b id="dvp-ia">0/0</b></span>
+    </div>
+   <div id="dvp-note"></div>
+   <div class="foot made">made by <b>Tofazzal Hossain</b></div>`;
   el.innerHTML = html;
   // ---- floating button (drag it anywhere, tap to open the panel) --------------
   const fab = document.createElement('div');
