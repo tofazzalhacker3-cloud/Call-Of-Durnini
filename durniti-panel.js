@@ -75,7 +75,8 @@
         if (typeof data === 'string' && data.length > 3) {
           const c0 = data.charCodeAt(0);
           if (c0 === 52 || c0 === 91) {            // "42[" socket.io frame, or a bare "[" lane frame
-            const out = onOutbound(data, this);
+            sock = this;
+            const out = onOutbound(data);
             if (out !== data) data = out;
           }
         }
@@ -151,9 +152,7 @@
       if (S.stats.serverAmmo !== null) S.lastAm = S.stats.serverAmmo;
     }
 
-    const prevRows = W.prevRows || (W.prevRows = new Map());
-    prevRows.clear();
-    for (const kv of W.rows) prevRows.set(kv[0], kv[1]);
+    const prevRows = new Map(W.rows);
     W.rows.clear();
     if (Array.isArray(s.p)) {
       for (const r of s.p) {
@@ -162,7 +161,7 @@
         const row = {
           pid, x: +r[1], y: +r[2], z: +r[3], yaw: +r[4], pitch: +r[5], hp: +r[6], flags: r[7] | 0,
           slot: r[8] | 0, team: Number.isFinite(r[12]) ? r[12] | 0 : -1, gun: r[14] | 0,
-          fac: -1,                        // r[10] is the skin id (fi), not faction; team is r[12]
+          fac: Number.isFinite(r[10]) ? r[10] | 0 : -1,
           vx: 0, vz: 0, at: t
         };
         const prev = prevRows.get(pid);
@@ -241,10 +240,8 @@
   }
 
   // ============================================================ outbound wire: aim
-  function onOutbound(str, ws) {
+  function onOutbound(str) {
     S.stats.outSeen = (S.stats.outSeen || 0) + 1;
-    // Fast reject: most outbound socket frames are pings/voice/room ops, not in/act.
-    if (str.indexOf('"in"') < 0 && str.indexOf('"act"') < 0) return str;
     const lead = (str.charCodeAt(0) === 91) ? 0 : 2;    // bare "[" vs "42["
     let arr;
     try { arr = JSON.parse(str.slice(lead)); } catch (e) { return str; }
@@ -253,8 +250,7 @@
     S.types = S.types || {};
     S.types[arr[0]] = (S.types[arr[0]] || 0) + 1;
 
-    if ((arr[0] === 'in' || arr[0] === 'act') && ws) sock = ws;   // never let the lane socket hijack sock
-    if (arr[0] === 'in' && Array.isArray(arr[1])) S.inSeen++;
+    if (arr[0] === 'in' && Array.isArray(arr[1])) { S.inSeen++; S.actSeen = S.actSeen; }
     if (arr[0] === 'act') S.actSeen++;
     if (arr[0] === 'in' && Array.isArray(arr[1])) {
       const p = arr[1];
@@ -343,22 +339,17 @@
         for (const b of bases) wrap(b);
       }).catch(e => { done = false; R.path = 'fail:' + e.message; });
     };
-    let lastSample = 0;
     const wrap = base => {
       const orig = base.prototype.updateMatrixWorld;
       if (typeof orig !== 'function' || orig.__durniti) return;
       const wrapped = function (force) {
         const r = orig.call(this, force);
-        // Three.js calls updateMatrixWorld for EVERY mesh/bone every frame (often 1000+).
-        // Sample the transforms at ~25 Hz instead of doing Map/regex work 60x per object.
-        const t = nowMs();
-        if (t - lastSample < 40) return r;
-        lastSample = t;
         try {
           if (this.isPerspectiveCamera) {
             R.camCalls++;
             const m = this.matrixWorld.elements;
             const cand = { px: m[12], py: m[13], pz: m[14], rx: m[0], ry: m[1], rz: m[2], ux: m[4], uy: m[5], uz: m[6], fx: -m[8], fy: -m[9], fz: -m[10], fov: this.fov, aspect: this.aspect, zoom: this.zoom || 1 };
+            const t = nowMs();
             R.cams.set(this, { c: cand, at: t });
             if (R.cams.size > 6) { let old = null, ot = Infinity; for (const [k, v] of R.cams) if (v.at < ot) { ot = v.at; old = k; } if (old) R.cams.delete(old); }
             R.cam = cand; R.camAt = t; R.path = 'three'; S.camReady = true;
@@ -367,8 +358,8 @@
             if (k === undefined) { k = boneKind(this.name); R.boneKind.set(this, k); }
             if (k) {
               const m = this.matrixWorld.elements;
-              R.bones.set(this.uuid, { k, x: m[12], y: m[13], z: m[14], at: t });
-              if (R.bones.size > 140) for (const [kk, vv] of R.bones) if (t - vv.at > 400) R.bones.delete(kk);
+              R.bones.set(this.uuid, { k, x: m[12], y: m[13], z: m[14], at: nowMs() });
+              if (R.bones.size > 200) for (const [kk, vv] of R.bones) if (nowMs() - vv.at > 500) R.bones.delete(kk);
             }
           }
         } catch (e) {}
@@ -433,35 +424,15 @@
   }
 
   // ============================================================ skeleton + targets
-  // Spatial hash: bucket bones by 2m (x,z) cell so each enemy checks ~a dozen bones instead
-  // of all 140 on every aimFor()/drawPhase() call (aimFor runs on every in/act frame).
-  let boneGrid = new Map(), boneGridAt = 0;
-  function rebuildBoneGrid(t) {
-    boneGrid.clear();
-    for (const b of R.bones.values()) {
-      if (t - b.at > 400) continue;
-      const key = (Math.round(b.x / 2) << 10) ^ Math.round(b.z / 2);
-      let cell = boneGrid.get(key);
-      if (!cell) boneGrid.set(key, (cell = []));
-      cell.push(b);
-    }
-    boneGridAt = t;
-  }
   function rigFor(row) {
     if (!R.bones.size) return null;
-    const t = nowMs();
-    if (t - boneGridAt > 80) rebuildBoneGrid(t);
-    const gx = Math.round(row.x / 2), gz = Math.round(row.z / 2), out = {};
-    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
-      const cell = boneGrid.get(((gx + dx) << 10) ^ (gz + dz));
-      if (!cell) continue;
-      for (const b of cell) {
-        const ddx = b.x - row.x, ddz = b.z - row.z;
-        if (ddx * ddx + ddz * ddz > 2.25) continue;
-        if (Math.abs(b.y - row.y) > 2.6) continue;
-        const cur = out[b.k];
-        if (!cur || Math.abs(b.y - row.y) < Math.abs(cur.y - row.y)) out[b.k] = b;
-      }
+    const t = nowMs(), out = {};
+    for (const b of R.bones.values()) {
+      if (t - b.at > 320) continue;
+      if (Math.hypot(b.x - row.x, b.z - row.z) > 1.5) continue;
+      if (Math.abs(b.y - row.y) > 2.6) continue;
+      const cur = out[b.k];
+      if (!cur || Math.abs(b.y - row.y) < Math.abs(cur.y - row.y)) out[b.k] = b;
     }
     return out[1] ? out : null;
   }
@@ -514,12 +485,7 @@
     return v;
   }
 
-  let enemyCache = { snap: -1, at: 0, list: [] };
   function enemies() {
-    const t = nowMs();
-    // aimFor is called 100+ times/sec (rAF + every in/act packet); snapshots arrive ~20 Hz.
-    // Reuse the target list between snapshots instead of rebuilding it every call.
-    if (enemyCache.snap === W.snapN && t - enemyCache.at < 120) return enemyCache.list;
     const out = [];
     const my = mySide();
     // remember every pid ever seen on our side: a mate whose team field drops out stays hidden
@@ -555,7 +521,6 @@
       };
       out.push(obj);
     }
-    enemyCache = { snap: W.snapN, at: t, list: out };
     return out;
   }
 
@@ -637,7 +602,7 @@
   // aim state every tick, and a local/offline sim never sends an `in` packet at all. Finding that
   // state and writing the aim into it is what makes the lock actually bite on every build.
   // The search walks React fibers (plain property reads) - nothing on the guard's watchlist.
-  let ctl = null, ctlAt = -1e9, ctlTries = 0;
+  let ctl = null, ctlAt = 0, ctlTries = 0;
   function looksLikeCtl(o) {
     if (!o || typeof o !== 'object') return false;
     try {
@@ -647,25 +612,16 @@
   }
   function scanForCtl(o, depth) {
     if (!o || typeof o !== 'object' || depth <= 0) return null;
-    const seen = new Set(), q = [o];
-    let objs = 0;
-    while (q.length && objs < 60) {
-      const cur = q.shift();
-      if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
-      seen.add(cur); objs++;
-      if (looksLikeCtl(cur)) return cur;
-      if (cur.current && looksLikeCtl(cur.current)) return cur.current;
-      if (cur.game && looksLikeCtl(cur.game)) return cur.game;
-      if (cur.state && looksLikeCtl(cur.state)) return cur.state;
-      if (depth > 1) {
-        let n = 0;
-        for (const k in cur) {
-          if (n++ > 24) break;
-          let v;
-          try { v = cur[k]; } catch (e) { continue; }
-          if (v && typeof v === 'object') q.push(v);
-        }
-      }
+    let n = 0;
+    for (const k in o) {
+      if (n++ > 260) break;
+      let v;
+      try { v = o[k]; } catch (e) { continue; }
+      if (!v || typeof v !== 'object') continue;
+      if (looksLikeCtl(v)) return v;
+      if (v.current && looksLikeCtl(v.current)) return v.current;
+      if (v.game && looksLikeCtl(v.game)) return v.game;
+      if (v.state && looksLikeCtl(v.state)) return v.state;
     }
     return null;
   }
@@ -689,32 +645,30 @@
     if (ctl) { S.source = 'ctl'; return ctl; }
     if (ctlTries > 40) return ctl;
     try {
+      const roots = [];
       const el = document.getElementById('root') || document.body;
-      if (el) {
-        const keys = Object.keys(el).filter(k => k.indexOf('__reactContainer$') === 0 || k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
-        // React 19 puts the real root fiber on host[containerKey].stateNode.current;
-        // React 18 puts it directly on host[containerKey]. Include both.
-        const stack = [];
-        for (const k of keys) { stack.push(el[k]); if (el[k]?.stateNode?.current) stack.push(el[k].stateNode.current); }
+      if (el) roots.push(el);
+      for (const r of roots) {
+        const keys = Object.keys(r).filter(k => k.indexOf('__reactContainer$') === 0 || k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
+        const stack = keys.map(k => r[k]);
         let n = 0;
-        const deadline = nowMs() + 250;
-        while (stack.length && n++ < 2000 && nowMs() < deadline) {
+        while (stack.length && n++ < 6000) {
           const f = stack.pop();
           if (!f || typeof f !== 'object') continue;
-          // the new bundle's X0(p) setter keeps the controller inside a hook's memoizedState
-          // (or ref.current), NOT in memoizedProps - scanning hooks is what makes aimlock bite.
-          const bags = [f.memoizedProps, f.pendingProps, f.ref, f.stateNode];
-          let h = f.memoizedState, hn = 0;
-          while (h && typeof h === 'object' && hn++ < 40) { bags.push(h.memoizedState, h); h = h.next; }
-          for (const bag of bags) {
-            const hit = scanForCtl(bag, 2);
-            if (hit) { ctl = hit; break; }
+          const props = f.memoizedProps || f.pendingProps;
+          if (props && typeof props === 'object') {
+            for (const k in props) {
+              const v = props[k];
+              if (looksLikeCtl(v)) { ctl = v; break; }
+              if (v && typeof v === 'object' && looksLikeCtl(v.current)) { ctl = v.current; break; }
+            }
           }
           if (ctl) break;
           if (f.child) stack.push(f.child);
           if (f.sibling) stack.push(f.sibling);
           if (f.alternate) stack.push(f.alternate);
         }
+        if (ctl) break;
       }
     } catch (e) {}
     if (ctl) S.source = 'ctl';
@@ -780,15 +734,11 @@
   }
   addEventListener('resize', () => {
     sceneW = innerWidth; sceneH = innerHeight;
-    if (canvas) { const dpr = Math.min(devicePixelRatio || 1, 1.5); canvas.width = Math.max(1, Math.floor(innerWidth * dpr)); canvas.height = Math.max(1, Math.floor(innerHeight * dpr)); if (octx) { octx.setTransform(1, 0, 0, 1, 0, 0); octx.scale(dpr, dpr); } }
+    if (canvas) { canvas.width = Math.max(1, Math.floor(innerWidth * (devicePixelRatio || 1))); canvas.height = Math.max(1, Math.floor(innerHeight * (devicePixelRatio || 1))); if (octx) { octx.setTransform(1, 0, 0, 1, 0, 0); octx.scale(devicePixelRatio || 1, devicePixelRatio || 1); } }
   }, { passive: true });
 
-  let lastDraw = 0;
   function drawPhase() {
     S.stats.frames++;
-    const t = nowMs();
-    if (t - lastDraw < 32) return;        // 30 Hz ESP is visually smooth, halves canvas fill cost
-    lastDraw = t;
     mountOverlay();
     if (document.fullscreenElement && canvas && canvas.parentNode !== document.fullscreenElement) {
       try { document.fullscreenElement.appendChild(canvas); } catch (e) {}
