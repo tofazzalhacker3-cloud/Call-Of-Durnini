@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         DURNITI v10 — aimbot + aimlock / ESP / no-recoil
+// @name         DURNITI v11 — aimbot + aimlock / ESP / no-recoil
 // @namespace    tofazzal.hossain.durniti
-// @version      10.0.0
+// @version      11.0.0
 // @description  Head-lock aimbot (lock lives inside the aimbot), bone ESP, teammates hidden, no recoil. Wire + view-state lock, no synthetic input.
 // @author       Tofazzal Hossain
 // @match        https://callofdurniti.com/*
@@ -56,6 +56,7 @@
     compP: 0, compY: 0, compHold: 0,
     lastAs: null, lastAm: null, fireSrc: 'none', reason: 'standby', teamGuess: false, eye: [0, 1.55, 0], types: {},
     targets: new Map(),         // pid -> last time we locked it (for hit inference)
+    stick: { pid: null, until: 0 }, vel: new Map(), lastAimCall: 0,
     inSeen: 0, actSeen: 0, snapAt: 0, lastAimAt: 0, lastAimPid: null
   };
 
@@ -448,13 +449,21 @@
   function aimPoint(row, rigIn) {
     const rig = rigIn || rigFor(row);
     const hh = clamp(S.settings.headHeight, 0, 1);
+    const crouch = !!(row.flags & FLAG.CROUCH);
+    const minY = row.y + (crouch ? 0.75 : 1.05);          // never aim at shins
     if (rig && rig[1]) {
+      if (!S.settings.aimHead) {                          // body aim = chest bone, not the jaw
+        const chest = rig[4] || rig[3] || rig[1];
+        return { x: chest.x, y: Math.max(minY, chest.y), z: chest.z, bone: true };
+      }
       const jaw = rig[1], crown = rig[2];
-      if (crown && crown.y > jaw.y + 0.02) return { x: jaw.x + (crown.x - jaw.x) * hh, y: jaw.y + (crown.y - jaw.y) * hh, z: jaw.z + (crown.z - jaw.z) * hh, bone: true };
-      return { x: jaw.x, y: jaw.y + SKULL * hh, z: jaw.z, bone: true };
+      if (crown && crown.y > jaw.y + 0.02) {
+        return { x: jaw.x + (crown.x - jaw.x) * hh, y: Math.max(minY, jaw.y + (crown.y - jaw.y) * hh), z: jaw.z + (crown.z - jaw.z) * hh, bone: true };
+      }
+      return { x: jaw.x, y: Math.max(minY, jaw.y + SKULL * hh), z: jaw.z, bone: true };
     }
-    const jawY = row.y + ((row.flags & FLAG.CROUCH) ? JAW_CROUCH : JAW_STAND);
-    return { x: row.x, y: jawY + SKULL * hh, z: row.z, bone: false };
+    const jawY = row.y + (crouch ? JAW_CROUCH : JAW_STAND);
+    return { x: row.x, y: Math.max(minY, jawY + SKULL * hh), z: row.z, bone: false };
   }
 
   // Which side is this row on? The explicit team field wins; a faction index is used only when the
@@ -472,6 +481,17 @@
     return '';
   }
   W.mates = W.mates || new Set();
+
+  function velOf(pid, vxIn, vzIn) {
+    // a wrong snapshot rate must never turn into a 300 m/s lead: a soldier sprints at ~7
+    const vx = clamp(+vxIn || 0, -12, 12), vz = clamp(+vzIn || 0, -12, 12);
+    let v = S.vel.get(pid);
+    if (!v) { v = { x: vx, z: vz }; S.vel.set(pid, v); }
+    else if (vx * v.x < 0 || vz * v.z < 0) { v.x = vx * 0.5; v.z = vz * 0.5; }   // direction flip: restart
+    else { v.x += (vx - v.x) * 0.45; v.z += (vz - v.z) * 0.45; }
+    if (S.vel.size > 64) S.vel.delete(S.vel.keys().next().value);
+    return v;
+  }
 
   function enemies() {
     const out = [];
@@ -498,11 +518,12 @@
       }
       const rig = rigFor(row);
       const ap = aimPoint(row, rig);
+      const v = velOf(row.pid, row.vx || 0, row.vz || 0);
       const obj = {
         pid: row.pid, team: row.team, hp: row.hp,
         name: W.names.get(row.pid) || '#' + row.pid,
         x: row.x, y: row.y, z: row.z,
-        hx: ap.x, hy: ap.y, hz: ap.z, bone: ap.bone, vx: row.vx || 0, vz: row.vz || 0,
+        hx: ap.x, hy: ap.y, hz: ap.z, bone: ap.bone, vx: v.x, vz: v.z,
         cx: ap.x, cy: row.y + ((row.flags & FLAG.CROUCH) ? 1.30 : 1.85), cz: ap.z,
         rig
       };
@@ -517,34 +538,71 @@
   // how an aimbot ends up "not locking" on a device where the camera hook never installed.
   function aimFor(baseYaw, basePitch, idx, hard) {
     if (!S.settings.aim || S.guard) { S.reason = S.guard ? 'guard' : 'aim off'; return null; }
+    const t = nowMs();
     const eye = eyePos();
     const list = enemies();
     S.stats.enemies = list.length;
-    if (!list.length) { S.reason = 'no targets'; return null; }
-    let best = null, bestScore = Infinity, seen = 0;
-    const lead = S.settings.lead ? 0.085 : 0;
+    if (!list.length) { S.reason = 'no targets'; S.stick.pid = null; return null; }
+
+    // the aim direction is a unit vector, so the cone test needs no acos: one dot product per body
+    const fovCos = Math.cos(clamp(S.settings.aimFov, 5, 180) * D2R);
+    const cyaw = Math.cos(basePitch);
+    const fx = -Math.sin(baseYaw) * cyaw, fy = Math.sin(basePitch), fz = -Math.cos(baseYaw) * cyaw;
+    const stickPid = S.stick.until > t ? S.stick.pid : null;
+    let best = null, bestScore = Infinity, inFov = 0, inRange = 0;
+
     for (const e of list) {
-      const tx = e.hx + e.vx * lead, tz = e.hz + e.vz * lead;
+      // where the body will be when the bullet gets there: distance / muzzle speed, capped, and only
+      // when the body actually moves (a jittery velocity must not shake the aim)
+      const d0 = Math.hypot(e.hx - eye[0], e.hy - eye[1], e.hz - eye[2]);
+      const speed = Math.hypot(e.vx, e.vz);
+      const tof = (S.settings.lead && speed > 1.2) ? clamp(d0 / 340, 0, 0.22) : 0;
+      const tx = e.hx + e.vx * tof, tz = e.hz + e.vz * tof;
       const dx = tx - eye[0], dy = e.hy - eye[1], dz = tz - eye[2];
       const d = Math.hypot(dx, dy, dz);
-      if (!(d > 0.6) || d > S.settings.fireRange) continue;
-      const wantYaw = Math.atan2(-dx, -dz), wantPitch = Math.atan2(dy, Math.hypot(dx, dz));
-      const off = angBetween(baseYaw, basePitch, wantYaw, wantPitch) * R2D;
-      seen++;
-      if (off > S.settings.aimFov) continue;
-      const score = off + d * 0.15;
+      if (!(d > 0.6)) continue;
+      inRange++;
+      if (d > S.settings.fireRange) continue;
+      const dot = (fx * dx + fy * dy + fz * dz) / d;
+      if (dot < fovCos) continue;
+      inFov++;
+      const off = Math.acos(clamp(dot, -1, 1)) * R2D;
+      // closest to the crosshair wins, distance breaks ties, a hurt body is worth finishing, and the
+      // body we already hold keeps a strong bonus so the aim never flickers between two neighbours
+      let score = off + d * 0.15;
+      if (e.hp > 0 && e.hp < 45) score -= 8;
+      if (e.pid === stickPid) score -= 22;
       if (score < bestScore) { bestScore = score; best = { e, d, off, tx, tz }; }
     }
-    if (!best) { S.reason = seen ? 'out of fov (' + S.settings.aimFov + '°)' : 'out of range'; return null; }
+
+    if (!best) {
+      S.stick.pid = null;
+      S.reason = inFov === 0 ? 'out of fov (' + S.settings.aimFov + '°)' : 'out of range';
+      return null;
+    }
+
+    const bdx = best.tx - eye[0], bdz = best.tz - eye[2];
+    const wantYaw = Math.atan2(-bdx, -bdz);
+    const wantPitch = Math.atan2(best.e.hy - eye[1], Math.hypot(bdx, bdz));
+
+    // frame-rate independent smoothing: aimSmooth is the fraction covered in one 60 Hz frame, so a
+    // phone running at 30 fps converges at the same wall-clock speed. A shot always snaps fully.
+    const dt = clamp(t - (S.lastAimCall || t - 16.7), 6, 40);
+    S.lastAimCall = t;
+    const smooth = clamp(S.settings.aimSmooth, 0.05, 1);
+    let k = hard ? 1 : 1 - Math.pow(1 - smooth, dt / 16.7);
+    const dYaw = wrapPi(wantYaw - baseYaw), dPitch = wantPitch - basePitch;
+    if (Math.abs(dYaw) < 0.012 && Math.abs(dPitch) < 0.012) k = 1;   // deadzone: never sit a degree off
+
     S.reason = 'locked';
-    S.lastAimPid = best.pid; S.lastAimAt = nowMs();
-    const dx = best.tx - eye[0], dy = best.e.hy - eye[1], dz = best.tz - eye[2];
-    const wantYaw = Math.atan2(-dx, -dz), wantPitch = Math.atan2(dy, Math.hypot(dx, dz));
-    // the aimlock lives inside the aimbot: it follows while idle and snaps the moment you fire
-    const k = hard ? 1 : clamp(S.settings.aimSmooth, 0.05, 1);
-    const yaw = baseYaw + wrapPi(wantYaw - baseYaw) * k;
-    const pitch = clamp(basePitch + (wantPitch - basePitch) * k, -1.54, 1.54);
-    return { yaw, pitch, eye, pid: best.e.pid, head: S.settings.aimHead && best.e.bone, dist: best.d, off: best.off };
+    S.lastAimPid = best.e.pid; S.lastAimAt = t;
+    S.stick.pid = best.e.pid; S.stick.until = t + 450;
+    return {
+      yaw: baseYaw + dYaw * k,
+      pitch: clamp(basePitch + dPitch * k, -1.54, 1.54),
+      eye, pid: best.e.pid, head: S.settings.aimHead && best.e.bone,
+      dist: best.d, off: best.off, lead: S.settings.lead ? +(best.tx - best.e.hx).toFixed(2) : 0
+    };
   }
 
   // ============================================================ controller path
@@ -854,7 +912,7 @@
     S, W, R,
     feed: (obj) => onInbound('42' + JSON.stringify(obj)),
     send: (obj) => onOutbound('42' + JSON.stringify(obj)),
-    enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim, verdict,
+    enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim, verdict, aimPoint,
     _attachCtl: (o) => { ctl = o; },
     _setSock: (o) => { sock = o; },
     keepAlive,
