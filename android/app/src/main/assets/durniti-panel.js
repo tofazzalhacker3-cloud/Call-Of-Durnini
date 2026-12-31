@@ -16,6 +16,11 @@
   const nowMs = () => performance.now();
   const wrapPi = a => { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
   const FLAG = { GROUND: 1, CROUCH: 2, SPRINT: 4, DEAD: 8, HID: 16384 };
+  const angBetween = (y1, p1, y2, p2) => {
+    const c1 = Math.cos(p1), c2 = Math.cos(p2);
+    const d = Math.sin(p1) * Math.sin(p2) + c1 * c2 * Math.cos(y1 - y2);
+    return Math.acos(clamp(d, -1, 1));
+  };
   const JAW_STAND = 1.50, JAW_CROUCH = 0.95, SKULL = 0.22;   // skull height above the jaw bone
 
   // ============================================================ settings (mirror of app-panel.js)
@@ -25,7 +30,7 @@
       radar: true, tracers: false, teamCheck: true,
       aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.9,
       autoFire: true, fireRange: 90, aimOnFire: true, fireHold: 260,
-      infAmmo: false, noReload: false, noRecoil: true, lead: true
+      infAmmo: false, noReload: false, noRecoil: true, lead: true, __v: 6
     },
     stats: {
       frames: 0, draws: 0, enemies: 0, hits: 0, heads: 0, shots: 0, locks: 0, comp: 0,
@@ -35,6 +40,7 @@
     lastTouch: 0, taps: [], cleaned: false, guard: '', disarmedAt: 0, patched: 1,
     recoil: {}, lastShot: null, shotIdx: 0, lastGun: -1, lastShotAt: 0,
     compP: 0, compY: 0, compHold: 0,
+    lastAs: null, lastAm: null, fireSrc: 'none', reason: 'aim off', teamGuess: false,
     targets: new Map()          // pid -> last time we locked it (for hit inference)
   };
 
@@ -119,6 +125,12 @@
       const am = Array.isArray(me.am) ? me.am[gun] : (typeof me.am === 'number' ? me.am : null);
       S.stats.serverAmmo = Number.isFinite(am) ? am : null;
       S.stats.ammo = S.stats.serverAmmo;
+      // two fire signals that do not depend on the act packet: the acked shot counter and the mag
+      const as = Number.isFinite(me.as) ? me.as : null;
+      if (as !== null && S.lastAs !== null && as > S.lastAs) { S.lastShotAt = nowMs(); S.fireSrc = 'me.as'; }
+      if (as !== null) S.lastAs = as;
+      if (S.stats.serverAmmo !== null && S.lastAm !== null && S.stats.serverAmmo < S.lastAm) { S.lastShotAt = nowMs(); if (S.fireSrc === 'none') S.fireSrc = 'me.am'; }
+      if (S.stats.serverAmmo !== null) S.lastAm = S.stats.serverAmmo;
     }
 
     const prevRows = new Map(W.rows);
@@ -207,7 +219,10 @@
       // the view is snapped while the trigger is down (so the crosshair really moves), and the
       // accumulated recoil is subtracted from every input until it decays - that is "no recoil".
       const firing = nowMs() - S.lastShotAt < Math.max(140, S.settings.fireHold);
-      const wantAim = S.settings.aim && (!S.settings.aimOnFire || firing);
+      // if the build never sends a fire packet we can read, "only while firing" would mean never:
+      // in that case the lock is continuous, because the input stream *is* the trigger.
+      const noFireSignal = S.fireSrc === 'none';
+      const wantAim = S.settings.aim && (!S.settings.aimOnFire || firing || noFireSignal);
       const wantComp = S.settings.noRecoil && S.compHold > 0;
       if (!wantAim && !wantComp) return str;
       let ny = yaw, np = pitch, did = false;
@@ -244,6 +259,7 @@
 
       const eye = eyePos();
       let moved = false, pid = null, head = false;
+      S.fireSrc = 'act';
       if (S.settings.aim) {
         const aim = aimFor(yaw, pitch, S.shotIdx);
         if (aim) { yaw = aim.yaw; pitch = aim.pitch; pid = aim.pid; head = aim.head; moved = true; S.stats.locks++; S.targets.set(pid, t); }
@@ -392,47 +408,55 @@
   }
 
   function enemies() {
-    const out = [];
+    const out = [], all = [];
     for (const row of W.rows.values()) {
       if (row.pid === W.you) continue;
       if (row.flags & FLAG.DEAD) continue;
-      if (S.settings.teamCheck && W.team >= 0 && row.team === W.team) continue;
       const rig = rigFor(row);
       const ap = aimPoint(row, rig);
-      out.push({
+      const obj = {
         pid: row.pid, team: row.team, hp: row.hp,
         name: W.names.get(row.pid) || '#' + row.pid,
         x: row.x, y: row.y, z: row.z,
         hx: ap.x, hy: ap.y, hz: ap.z, bone: ap.bone, vx: row.vx || 0, vz: row.vz || 0,
         cx: ap.x, cy: row.y + ((row.flags & FLAG.CROUCH) ? 1.30 : 1.85), cz: ap.z,
         rig
-      });
+      };
+      all.push(obj);
+      if (S.settings.teamCheck && W.team >= 0 && !S.teamGuess && row.team === W.team) continue;
+      out.push(obj);
     }
+    // a wrong team field must never leave the aimbot with nothing to shoot at
+    if (!out.length && all.length) { S.teamGuess = true; return all; }
     return out;
   }
 
   // ============================================================ aim
+  // The cone is measured in DEGREES between the player's own aim and the target, taken straight from
+  // the wire. It cannot go blind when the three.js hook or the projection is off - which is exactly
+  // how an aimbot ends up "not locking" on a device where the camera hook never installed.
   function aimFor(baseYaw, basePitch, idx) {
-    if (!S.settings.aim || S.guard) return null;
+    if (!S.settings.aim || S.guard) { S.reason = S.guard ? 'guard' : 'aim off'; return null; }
     const eye = eyePos();
-    const vb = viewBasis();
-    const cx = innerWidth / 2, cy = innerHeight / 2;
     const list = enemies();
     S.stats.enemies = list.length;
-    let best = null, bestScore = Infinity;
+    if (!list.length) { S.reason = 'no targets'; return null; }
+    let best = null, bestScore = Infinity, seen = 0;
     const lead = S.settings.lead ? 0.085 : 0;
     for (const e of list) {
       const tx = e.hx + e.vx * lead, tz = e.hz + e.vz * lead;
-      const d = Math.hypot(tx - eye[0], e.hy - eye[1], tz - eye[2]);
+      const dx = tx - eye[0], dy = e.hy - eye[1], dz = tz - eye[2];
+      const d = Math.hypot(dx, dy, dz);
       if (!(d > 0.6) || d > S.settings.fireRange) continue;
-      const pt = projectWith(vb, e.hx, e.hy, e.hz);
-      if (!pt) continue;
-      const off = Math.hypot(pt.x - cx, pt.y - cy);
+      const wantYaw = Math.atan2(-dx, -dz), wantPitch = Math.atan2(dy, Math.hypot(dx, dz));
+      const off = angBetween(baseYaw, basePitch, wantYaw, wantPitch) * R2D;
+      seen++;
       if (off > S.settings.aimFov) continue;
-      const score = off + d * 0.5;
+      const score = off + d * 0.15;
       if (score < bestScore) { bestScore = score; best = { e, d, off, tx, tz }; }
     }
-    if (!best) return null;
+    if (!best) { S.reason = seen ? 'out of fov (' + S.settings.aimFov + '°)' : 'out of range'; return null; }
+    S.reason = 'locked';
     const dx = best.tx - eye[0], dy = best.e.hy - eye[1], dz = best.tz - eye[2];
     const wantYaw = Math.atan2(-dx, -dz), wantPitch = Math.atan2(dy, Math.hypot(dx, dz));
     const k = clamp(S.settings.aimSmooth, 0.05, 1);
@@ -579,7 +603,8 @@
         hp: st.hp, mhp: st.mhp, ammo: st.ammo, serverAmmo: st.serverAmmo,
         hits: st.hits, heads: st.heads, shots: st.shots, overlayOn: !!canvas && canvas.isConnected,
         draws: st.draws, frames: st.frames, team: W.team, firing: nowMs() - S.lastShotAt < 300,
-        locked: st.locks > 0 && nowMs() - S.lastShotAt < 2000, snapHz: W.snapHz, bones: R.bones.size, comp: st.comp
+        locked: S.reason === 'locked' && S.settings.aim && !S.guard, snapHz: W.snapHz, bones: R.bones.size,
+        comp: st.comp, reason: S.guard ? 'guard' : (!S.settings.aim ? 'aim off' : S.reason), fireSrc: S.fireSrc, teamGuess: S.teamGuess
       } }));
       const vb = viewBasis();
       const me = W.you >= 0 ? W.rows.get(W.you) : null;
@@ -622,14 +647,20 @@
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
       radar: true, tracers: false, teamCheck: true,
-      aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.9,
-      autoFire: true, fireRange: 90, aimOnFire: true, fireHold: 260,
+      aim: false, aimHead: true, headHeight: 0.55, aimFov: 70, aimSmooth: 0.9,
+      autoFire: true, fireRange: 90, aimOnFire: false, fireHold: 260,
       infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
     tele: {}
   };
   const UIKEY = 'durnitiUI';
   try { Object.assign(S.settings, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
+  // one-time migration: older saves carry the gated aimbot + pixel cone that never locked
+  S.settings.__v = S.settings.__v || 0;
+  if (S.settings.__v < 6) {
+    S.settings.aimOnFire = false; S.settings.aimFov = 70; S.settings.aimSmooth = 0.9;
+    S.settings.noRecoil = true; S.settings.lead = true; S.settings.__v = 6;
+  }
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} };
   const push = () => { try { window.postMessage({ __durniti: true, type: 'settings', settings: S.settings }, '*'); } catch (e) {} };
 
@@ -684,7 +715,7 @@
   ];
   const SL = [
     ['headHeight', 'Aim height', 0, 100, 1, (v) => v + '%', (v) => v / 100, (v) => v * 100],
-    ['aimFov', 'FOV px', 40, 500, 5, (v) => v + 'px', (v) => v, (v) => v],
+    ['aimFov', 'Aim FOV °', 5, 180, 5, (v) => v + '°', (v) => v, (v) => v],
     ['aimSmooth', 'Snap speed', 5, 100, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
     ['fireRange', 'Range m', 10, 220, 5, (v) => v + 'm', (v) => v, (v) => v],
     ['fireHold', 'Hold ms', 60, 900, 20, (v) => v + 'ms', (v) => v, (v) => v]
@@ -841,7 +872,7 @@
     t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
     t('dvp-dr', d.draws || 0);
     const lk = el.querySelector('#dvp-lock');
-    lk.textContent = !S.settings.aim ? 'aim off' : (d.locked ? 'LOCKED' : (S.settings.aimOnFire ? 'fire to arm' : 'no target'));
+    lk.textContent = d.locked ? 'LOCKED' : (d.reason || 'no target');
     lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';
     el.querySelectorAll('[data-q]').forEach((b) => b.__sync && b.__sync());
     const note = el.querySelector('#dvp-note');

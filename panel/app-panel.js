@@ -10,14 +10,20 @@
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
       radar: true, tracers: false, teamCheck: true,
-      aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.9,
-      autoFire: true, fireRange: 90, aimOnFire: true, fireHold: 260,
+      aim: false, aimHead: true, headHeight: 0.55, aimFov: 70, aimSmooth: 0.9,
+      autoFire: true, fireRange: 90, aimOnFire: false, fireHold: 260,
       infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
     tele: {}
   };
   const UIKEY = 'durnitiUI';
   try { Object.assign(S.settings, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
+  // one-time migration: older saves carry the gated aimbot + pixel cone that never locked
+  S.settings.__v = S.settings.__v || 0;
+  if (S.settings.__v < 6) {
+    S.settings.aimOnFire = false; S.settings.aimFov = 70; S.settings.aimSmooth = 0.9;
+    S.settings.noRecoil = true; S.settings.lead = true; S.settings.__v = 6;
+  }
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} };
   const push = () => { try { window.postMessage({ __durniti: true, type: 'settings', settings: S.settings }, '*'); } catch (e) {} };
 
@@ -72,7 +78,7 @@
   ];
   const SL = [
     ['headHeight', 'Aim height', 0, 100, 1, (v) => v + '%', (v) => v / 100, (v) => v * 100],
-    ['aimFov', 'FOV px', 40, 500, 5, (v) => v + 'px', (v) => v, (v) => v],
+    ['aimFov', 'Aim FOV °', 5, 180, 5, (v) => v + '°', (v) => v, (v) => v],
     ['aimSmooth', 'Snap speed', 5, 100, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
     ['fireRange', 'Range m', 10, 220, 5, (v) => v + 'm', (v) => v, (v) => v],
     ['fireHold', 'Hold ms', 60, 900, 20, (v) => v + 'ms', (v) => v, (v) => v]
@@ -229,7 +235,7 @@
     t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
     t('dvp-dr', d.draws || 0);
     const lk = el.querySelector('#dvp-lock');
-    lk.textContent = !S.settings.aim ? 'aim off' : (d.locked ? 'LOCKED' : (S.settings.aimOnFire ? 'fire to arm' : 'no target'));
+    lk.textContent = d.locked ? 'LOCKED' : (d.reason || 'no target');
     lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';
     el.querySelectorAll('[data-q]').forEach((b) => b.__sync && b.__sync());
     const note = el.querySelector('#dvp-note');
