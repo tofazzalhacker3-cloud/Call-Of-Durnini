@@ -227,7 +227,7 @@
     const dot = el.querySelector('#dvp-dot'); dot.className = d.snapReady ? 'on' : '';
     if (fab) fab.classList.toggle('on', !!d.snapReady && (d.enemies || 0) >= 0);
     t('dvp-src', d.src ? d.src + ':' + (d.fireSrc || '-') : (d.snapReady ? 'ok' : 'waiting'));
-    t('dvp-you', (d.you >= 0 ? d.you : '—') + '/' + (d.rows || 0));
+    t('dvp-you', (d.you >= 0 ? d.you : '—') + '/' + (d.rows || 0) + (d.side ? ' ' + d.side : ''));
     t('dvp-en', d.enemies || 0);
     t('dvp-hp', Number.isFinite(d.hp) ? Math.round(d.hp) : '—');
     t('dvp-am', Number.isFinite(d.ammo) ? d.ammo : '—');

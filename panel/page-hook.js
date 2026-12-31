@@ -46,7 +46,7 @@
 
   // wire model
   const W = {
-    rows: new Map(), bots: new Map(), names: new Map(), prevHp: new Map(),
+    rows: new Map(), mates: new Set(), facSplit: 0, bots: new Map(), names: new Map(), prevHp: new Map(),
     room: null, you: -1, team: -1,
     lastSnap: 0, snapN: 0, snapHz: 0, events: {}, lastMe: null
   };
@@ -94,7 +94,7 @@
 
   function onRoom(ev, pl) {
     if (!pl || typeof pl !== 'object') return;
-    if (ev === 'room') W.room = pl;
+    if (ev === 'room') { W.room = pl; if (W.mates) W.mates.clear(); }
     const y = pl.you;
     if (typeof y === 'number' && y >= 0) W.you = y;
     else if (y && typeof y === 'object' && typeof y.pid === 'number') W.you = y.pid;
@@ -122,7 +122,7 @@
     const me = (s.me && typeof s.me === 'object') ? s.me : null;
     if (me) {
       W.lastMe = me;
-      if (typeof me.tm === 'number') W.team = me.tm;
+      if (typeof me.tm === 'number' && me.tm >= 0) W.team = me.tm;
       if (Number.isFinite(me.hp)) S.stats.hp = me.hp;
       if (Number.isFinite(me.mhp)) S.stats.mhp = me.mhp;
       const gun = Number.isFinite(S.lastGun) ? S.lastGun : 0;
@@ -146,6 +146,7 @@
         const row = {
           pid, x: +r[1], y: +r[2], z: +r[3], yaw: +r[4], pitch: +r[5], hp: +r[6], flags: r[7] | 0,
           slot: r[8] | 0, team: Number.isFinite(r[12]) ? r[12] | 0 : -1, gun: r[14] | 0,
+          fac: Number.isFinite(r[10]) ? r[10] | 0 : -1,
           vx: 0, vz: 0, at: t
         };
         const prev = prevRows.get(pid);
@@ -159,6 +160,9 @@
     }
     // team fallback: our own row
     if (W.team < 0 && W.you >= 0) { const meRow = W.rows.get(W.you); if (meRow) W.team = meRow.team; }
+    const facSeen = new Set();
+    for (const r of W.rows.values()) { if (r.fac >= 0) facSeen.add(r.fac); if (facSeen.size > 8) break; }
+    W.facSplit = facSeen.size;
     // trace events: recoil learning + hit inference
     if (Array.isArray(s.ev)) for (const e of s.ev) { if (Array.isArray(e) && e[0] === 'tr') onTrace(e); }
     inferHits(t);
@@ -416,12 +420,39 @@
     return { x: row.x, y: jawY + SKULL * hh, z: row.z, bone: false };
   }
 
+  // Which side is this row on? The explicit team field wins; a faction index is used only when the
+  // lobby really is split by it, so a shared or blank field can never hide the whole server.
+  function sideOf(row) {
+    if (!row) return '';
+    if (row.team >= 0) return 't' + row.team;
+    if (row.fac >= 0 && (W.facSplit || 0) > 1) return 'f' + row.fac;
+    return '';
+  }
+  function mySide() {
+    if (W.you >= 0) { const k = sideOf(W.rows.get(W.you)); if (k) return k; }
+    if (W.team >= 0) return 't' + W.team;
+    if (W.room && typeof W.room.tm === 'number' && W.room.tm >= 0) return 't' + W.room.tm;
+    return '';
+  }
+  W.mates = W.mates || new Set();
+
   function enemies() {
-    const out = [], all = [];
+    const out = [];
+    const my = mySide();
+    // remember every pid ever seen on our side: a mate whose team field drops out stays hidden
+    if (my) for (const r of W.rows.values()) if (sideOf(r) === my) W.mates.add(r.pid);
+    S.teamGuess = !my;
     for (const row of W.rows.values()) {
       if (row.pid === W.you) continue;
       if (row.flags & FLAG.DEAD) continue;
       if (Math.hypot(row.x - S.eye[0], row.z - S.eye[2]) < 2.2) continue;   // never lock our own body
+      if (S.settings.teamCheck && my) {
+        const side = sideOf(row);
+        if (side) {                                       // the wire states a side: it always wins
+          if (side === my) { W.mates.add(row.pid); continue; }
+          W.mates.delete(row.pid);
+        } else if (W.mates.has(row.pid)) continue;        // side went blank, memory keeps mates hidden
+      }
       const rig = rigFor(row);
       const ap = aimPoint(row, rig);
       const obj = {
@@ -432,12 +463,8 @@
         cx: ap.x, cy: row.y + ((row.flags & FLAG.CROUCH) ? 1.30 : 1.85), cz: ap.z,
         rig
       };
-      all.push(obj);
-      if (S.settings.teamCheck && W.team >= 0 && !S.teamGuess && row.team === W.team) continue;
       out.push(obj);
     }
-    // a wrong team field must never leave the aimbot with nothing to shoot at
-    if (!out.length && all.length) { S.teamGuess = true; return all; }
     return out;
   }
 
@@ -699,7 +726,8 @@
         locked: S.reason === 'locked' && S.settings.aim && !S.guard, snapHz: W.snapHz, bones: R.bones.size,
         comp: st.comp, reason: S.guard ? 'guard' : (!S.settings.aim ? 'aim off' : S.reason), fireSrc: S.fireSrc,
         teamGuess: S.teamGuess, src: (st.inLock || st.locks || st.ctlAim) ? (ctl ? 'ctl' : 'wire') : (ctl ? 'ctl' : 'idle'),
-        you: W.you, rows: W.rows.size, locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0
+        you: W.you, rows: W.rows.size, side: mySide(), mates: W.mates.size,
+        locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0
       } }));
       const vb = viewBasis();
       const me = W.you >= 0 ? W.rows.get(W.you) : null;
