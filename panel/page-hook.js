@@ -28,7 +28,7 @@
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
       radar: true, tracers: false, teamCheck: true,
-      aim: false, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
+      aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
       infAmmo: false, noReload: false, noRecoil: true, lead: true, __v: 7
     },
@@ -40,13 +40,21 @@
     lastTouch: 0, taps: [], cleaned: false, guard: '', disarmedAt: 0, patched: 1,
     recoil: {}, lastShot: null, shotIdx: 0, lastGun: -1, lastShotAt: 0,
     compP: 0, compY: 0, compHold: 0,
-    lastAs: null, lastAm: null, fireSrc: 'none', reason: 'aim off', teamGuess: false, eye: [0, 1.55, 0], types: {},
+    lastAs: null, lastAm: null, fireSrc: 'none', reason: 'standby', teamGuess: false, eye: [0, 1.55, 0], types: {},
     targets: new Map()          // pid -> last time we locked it (for hit inference)
   };
 
   // wire model
+  // the panel's saved settings are a second channel: even when postMessage never lands, the saved
+  // aim/esp/recoil flags still apply, so the aimbot cannot be silently switched off.
+  try {
+    const saved = JSON.parse((typeof localStorage !== 'undefined' && localStorage.getItem('durnitiSettings')) || '{}');
+    if (saved && typeof saved === 'object') Object.assign(S.settings, saved);
+  } catch (e) {}
+  Object.assign(S.settings, { aim: true, __v: 9 });
+
   const W = {
-    rows: new Map(), mates: new Set(), facSplit: 0, bots: new Map(), names: new Map(), prevHp: new Map(),
+    rows: new Map(), mates: new Set(), sideHist: new Set(), facSplit: 0, bots: new Map(), names: new Map(), prevHp: new Map(),
     room: null, you: -1, team: -1,
     lastSnap: 0, snapN: 0, snapHz: 0, events: {}, lastMe: null
   };
@@ -94,7 +102,7 @@
 
   function onRoom(ev, pl) {
     if (!pl || typeof pl !== 'object') return;
-    if (ev === 'room') { W.room = pl; if (W.mates) W.mates.clear(); }
+    if (ev === 'room') { W.room = pl; if (W.mates) W.mates.clear(); if (W.sideHist) W.sideHist.clear(); }
     const y = pl.you;
     if (typeof y === 'number' && y >= 0) W.you = y;
     else if (y && typeof y === 'object' && typeof y.pid === 'number') W.you = y.pid;
@@ -117,6 +125,7 @@
       W.snapHz = Math.round(W.snapHz * 0.7 + Math.min(60, hz) * 0.3);
     }
     W.lastSnap = t; W.snapN++; S.snapCount = W.snapN; S.snapReady = true;
+    if (!S.firstSnapAt) S.firstSnapAt = t;
     S.source = 'wire';
 
     const me = (s.me && typeof s.me === 'object') ? s.me : null;
@@ -160,6 +169,16 @@
     }
     // team fallback: our own row
     if (W.team < 0 && W.you >= 0) { const meRow = W.rows.get(W.you); if (meRow) W.team = meRow.team; }
+    // injected into a match that already started? the `room` packet is long gone, so recognise our own
+    // body as the only row standing where the camera is - a metre of slack, never more.
+    if (W.you < 0 && W.rows.size) {
+      const vb = viewBasis();
+      if (vb.exact) {
+        let best = -1, bd = 2.6;
+        for (const r of W.rows.values()) { const d = Math.hypot(r.x - vb.pos[0], r.z - vb.pos[2]); if (d < bd) { bd = d; best = r.pid; } }
+        if (best >= 0) { W.you = best; const mr = W.rows.get(best); if (mr && W.team < 0) W.team = mr.team; S.source = 'self@cam'; }
+      }
+    }
     const facSeen = new Set();
     for (const r of W.rows.values()) { if (r.fac >= 0) facSeen.add(r.fac); if (facSeen.size > 8) break; }
     W.facSplit = facSeen.size;
@@ -232,6 +251,7 @@
       const firing = nowMs() - S.lastShotAt < Math.max(160, S.settings.fireHold);
       const wantAim = S.settings.aim;          // one switch: the lock lives inside the aimbot
       S.lastIn = { p: p.slice(), at: nowMs() };
+      S.seqOut = Math.max(S.seqOut || 0, p[0] | 0);
       const wantComp = S.settings.noRecoil && S.compHold > 0;
       if (!wantAim && !wantComp) return str;
       let ny = yaw, np = pitch, did = false;
@@ -441,12 +461,18 @@
     const my = mySide();
     // remember every pid ever seen on our side: a mate whose team field drops out stays hidden
     if (my) for (const r of W.rows.values()) if (sideOf(r) === my) W.mates.add(r.pid);
-    S.teamGuess = !my;
+    // a side field that never once splits the lobby carries no side at all (FFA) - filtering then
+    // would hide every target. Once the match has shown two sides, filtering stays on for the match,
+    // so a snapshot that happens to hold only mates never leaks them back into the target list.
+    for (const r of W.rows.values()) { const k = sideOf(r); if (k) W.sideHist.add(k); }
+    const sawSides = W.sideHist.size;
+    const filter = !!my && sawSides >= 2;
+    S.teamGuess = !filter;
     for (const row of W.rows.values()) {
       if (row.pid === W.you) continue;
       if (row.flags & FLAG.DEAD) continue;
       if (Math.hypot(row.x - S.eye[0], row.z - S.eye[2]) < 2.2) continue;   // never lock our own body
-      if (S.settings.teamCheck && my) {
+      if (S.settings.teamCheck && filter) {
         const side = sideOf(row);
         if (side) {                                       // the wire states a side: it always wins
           if (side === my) { W.mates.add(row.pid); continue; }
@@ -551,15 +577,21 @@
   }
   function keepAlive(t) {
     if (!S.settings.aim || S.guard || !sock || sock.readyState !== 1) return;
-    if (!S.lastIn || t - S.lastIn.at < 700 || t - (S.lastIn.at) > 120000) return;
     if (t - (S.injectAt || 0) < 120) return;
-    const p = S.lastIn.p.slice();
+    let p = null, seq = 0;
+    if (S.lastIn && t - S.lastIn.at >= 700) {          // the game's own frame went quiet: repeat it
+      p = S.lastIn.p.slice();
+      seq = Math.max(S.seqOut || 0, p[0] | 0) + 1;
+    } else if (!S.lastIn && W.snapN > 0 && S.firstSnapAt && t - S.firstSnapAt > 4000) {
+      p = [0, 0, 0, 0, 0, 0];                          // never seen any input: build the first one
+      seq = (S.seqOut || 0) + 1;
+    } else return;
     const aim = aimFor(+p[3] || 0, +p[4] || 0, S.shotIdx, true);
     if (!aim) return;
-    p[0] = (p[0] | 0) + 1;                        // the sequence must keep climbing
-    p[1] = 0; p[2] = 0;                           // never invent movement
+    p[0] = seq; p[1] = 0; p[2] = 0;                    // never invent movement
     p[3] = r4(aim.yaw); p[4] = r4(aim.pitch);
     S.injectAt = t;
+    S.seqOut = seq;
     S.stats.inject = (S.stats.inject || 0) + 1;
     const f = '42' + JSON.stringify(['in', p]);
     try { nativeSend.call(sock, f); } catch (e) { try { sock.send(f); } catch (e2) {} }
@@ -724,7 +756,8 @@
         hits: st.hits, heads: st.heads, shots: st.shots, overlayOn: !!canvas && canvas.isConnected,
         draws: st.draws, frames: st.frames, team: W.team, firing: nowMs() - S.lastShotAt < 300,
         locked: S.reason === 'locked' && S.settings.aim && !S.guard, snapHz: W.snapHz, bones: R.bones.size,
-        comp: st.comp, reason: S.guard ? 'guard' : (!S.settings.aim ? 'aim off' : S.reason), fireSrc: S.fireSrc,
+        aimOn: !!S.settings.aim,
+        comp: st.comp, reason: S.guard ? 'guard' : (!S.settings.aim ? 'aim off' : (S.reason === 'aim off' ? 'standby' : S.reason)), fireSrc: S.fireSrc,
         teamGuess: S.teamGuess, src: (st.inLock || st.locks || st.ctlAim) ? (ctl ? 'ctl' : 'wire') : (ctl ? 'ctl' : 'idle'),
         you: W.you, rows: W.rows.size, side: mySide(), mates: W.mates.size,
         locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0

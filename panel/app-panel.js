@@ -10,7 +10,7 @@
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
       radar: true, tracers: false, teamCheck: true,
-      aim: false, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
+      aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
       infAmmo: false, noReload: false, noRecoil: true, lead: true
     },

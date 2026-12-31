@@ -1,1075 +1,1063 @@
 // ==UserScript==
-// @name         DURNITI v1.4 — packet aim / ESP / recoil / dguard
-// @namespace    smith.workshop.durniti
-// @version      1.4.0
-// @description  Wire-layer aim, bone-accurate ESP and self-learning recoil for callofdurniti.com. Single patched native, no synthetic input, trip-wire auto-disarm.
-// @author       smith
+// @name         DURNITI v10 — aimbot + aimlock / ESP / no-recoil
+// @namespace    tofazzal.hossain.durniti
+// @version      10.0.0
+// @description  Head-lock aimbot (lock lives inside the aimbot), bone ESP, teammates hidden, no recoil. Wire + view-state lock, no synthetic input.
+// @author       Tofazzal Hossain
 // @match        https://callofdurniti.com/*
 // @match        https://play.callofdurniti.com/*
 // @match        https://*.callofdurniti.com/*
 // @run-at       document-start
 // @grant        none
 // @inject-into  page
+// @noframes
 // ==/UserScript==
-// language: JavaScript, file: durniti-core.js, target: play.callofdurniti.com (userscript + Android WebView)
-// Engine for Call of Durniti. Packet-layer aim / ESP / recoil compensation. v1.4
-//
-// Wire facts (read out of the shipped bundle: index-C6xERIJy / skins-BF7o2Qpk / viewsize-BP5t1iKt / room-Bo4MBUjS):
-//   out : ws.send('42' + JSON.stringify([event, payload]))
-//         in  -> 42["in",  [seq, mx, mz, yaw, pitch, buttons]]      yaw/pitch = the client's *rendered* eye aim, 4 dp
-//         fire-> 42["act", ["f", weaponSlot, alt, yaw, pitch, seq]]
-//   in  : 42["s", {t, ph, p:[[pid,x,y,z,yaw,pitch,hp,flags,slot,emote,faction,f12,team,optic,gun]...],
-//                  n:[[id,kind,x,y,z,yaw,?,state]...], ev:[["tr",1,x,y,z,gun]|["hit",...]...], me:{...}}]
-//   flags: GROUND 1 | CROUCH 2 | SPRINT 4 | DEAD 8 | HID 16384
-//   head zone = top 0.30 m of (crouch ? 1.15 : 1.70)  ->  centre y + 1.55 / y + 1.00
-//   forward  = (-sin(yaw)cos(pitch), sin(pitch), -cos(yaw)cos(pitch))
-//
-// v1.1 fixes over 1.0:
-//   * self-pid resolution was structurally broken (own row was never a candidate) -> eye null -> no aim, bad ESP.
-//     Now a scored resolver: hello ack, aim echo (server reflects our 4-dp yaw/pitch), camera-position match,
-//     motion continuity, velocity signature. Any one of them is enough.
-//   * three.js hook installed too early (resource entries empty at document-start) -> silent fallback forever.
-//     Now PerformanceObserver + polling, plus camera validation against the resolved self eye.
-//   * ESP boxes are built geometrically (feet circle + head circle + capsule width), not a guessed width ratio.
-//   * diagnostics on the HUD: fires / locks / targets / self, so a dead path is visible instead of silent.
-(function () {
-  'use strict';
-  if (window.__DURNITI__) return;
-  window.__DURNITI__ = true;
+// Durniti Panel — page hook v4. Part 1 of 2 (engine). Part 2 app-panel.js is the UI.
+// target: callofdurniti.com / play.callofdurniti.com
+// Wire seam: WebSocket.prototype.send + 'message'  ->  snapshots, room.you, teams, names, dguard
+// Renderer seam: shipped three.js chunk, duck-typed by prototype.updateMatrixWorld -> camera + rig bones
+// One patched native, no Function.prototype.*, no synthetic input. Phantom shots only with Auto-fire on.
+'use strict';
 
-  const KEY = 'cod.durniti.v1';
-  const FLAG = { GROUND: 1, CROUCH: 2, SPRINT: 4, DEAD: 8, HID: 16384 };
-  const HEAD_STAND = 1.55, HEAD_CROUCH = 1.00, EYE_STAND = 1.55, EYE_CROUCH = 1.00, BODY_W = 0.72;
+(() => {
+  if (window.__durnitiHook) return;
+  window.__durnitiHook = true;
+  const T0 = performance.now();
+
+  // ============================================================ constants / math
   const D2R = Math.PI / 180, R2D = 180 / Math.PI;
-
-  const CFG = Object.assign({
-    master: true,
-    esp: true, box: true, health: true, name: true, dist: true, head: true, line: false,
-    espBots: true, espMates: false, maxDist: 260, espAlpha: 0.95, radar: true, hpNum: true, skeleton: true,
-    aim: true, aimKeyMode: 'fire', aimBone: 'head',
-    aimFov: 18, maxOffset: 45, leadMs: 90, smooth: 0.85, jitter: 0.28, missChance: 0,
-    aimBots: false, pitchClamp: 1.55, recoilComp: true,
-    // v1.3 - skull-volume aiming from the game's own rig, plus human motion limits
-    boneAim: true, headHeight: 0.55, humanize: true, reactMs: 110, turnCap: 14,
-    // v1.3 - dguard hardening
-    autoDisarm: true, espFlicker: 0, stealth: true,
-    // v1.4 - human profile (randomised once per session, so two installs never behave identically)
-    profileAuto: true, missPct: 12, panelAutoHide: 20000, mask: true,
-    camHook: true, hud: true, debug: false
-  }, (() => { try { return JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { return {}; } })());
-  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(CFG)); } catch (e) {} };
-
-  // ---------------------------------------------------------------- state
-  const S = {
-    myPid: -1, myTeam: -1, myFaction: -1, helloPid: -1, roomPid: -1, snapMePid: -1, meKeys: null, room: null, initPl: null,
-    players: new Map(), bots: new Map(), shadow: new Map(), names: new Map(), nameCount: 0,
-    me: null, snapAt: 0, snapT: 0, snapHz: 0, snapN: 0,
-    sentAims: [], fires: 0, locks: 0, tgts: 0, wire: 0,
-    cam: null, camAt: 0, camPath: 'none', camScore: -1, hookLog: [], camCalls: 0, camMap: new Map(),
-    recoil: {}, shots: [], shotIdx: 0, lastShotAt: 0, lastGun: -1,
-    target: null, lastAim: null, selfTries: 0, err: '', events: {}, guard: '',
-    bones: new Map(), boneHits: 0, boneAt: 0, targetAt: 0, lockPid: null, seenPids: new Map(),
-    prof: null, lastTouch: 0, cleaned: false, taps: [], guardLog: [],
-    disarmed: '', disarmAt: 0, patchedNatives: 0, boneKindCache: new WeakMap()
-  };
-
-  // ---------------------------------------------------------------- math
-  const wrapPi = a => { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
-  const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
-  const fwdOf = (yaw, pitch) => [-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
-  const dirToAngles = (dx, dy, dz) => {
-    const l = Math.hypot(dx, dy, dz) || 1e-6;
-    return { yaw: Math.atan2(-dx, -dz), pitch: Math.asin(clamp(dy / l, -1, 1)) };
-  };
-  const angBetween = (y1, p1, y2, p2) => {
-    const a = fwdOf(y1, p1), b = fwdOf(y2, p2);
-    return Math.acos(clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1, 1)) * R2D;
-  };
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
   const nowMs = () => performance.now();
+  const wrapPi = a => { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
+  const FLAG = { GROUND: 1, CROUCH: 2, SPRINT: 4, DEAD: 8, HID: 16384 };
+  const angBetween = (y1, p1, y2, p2) => {
+    const c1 = Math.cos(p1), c2 = Math.cos(p2);
+    const d = Math.sin(p1) * Math.sin(p2) + c1 * c2 * Math.cos(y1 - y2);
+    return Math.acos(clamp(d, -1, 1));
+  };
+  const JAW_STAND = 1.50, JAW_CROUCH = 0.95, SKULL = 0.22;   // skull height above the jaw bone
 
-  // ---------------------------------------------------------------- eye / aim
-  const eyeH = flags => (flags & FLAG.CROUCH) ? EYE_CROUCH : EYE_STAND;
-  const headH = flags => (flags & FLAG.CROUCH) ? HEAD_CROUCH : HEAD_STAND;
+  // ============================================================ settings (mirror of app-panel.js)
+  const S = {
+    settings: {
+      esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
+      radar: true, tracers: false, teamCheck: true,
+      aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
+      autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
+      infAmmo: false, noReload: false, noRecoil: true, lead: true, __v: 7
+    },
+    stats: {
+      frames: 0, draws: 0, enemies: 0, hits: 0, heads: 0, shots: 0, locks: 0, comp: 0,
+      hp: null, mhp: null, ammo: null, serverAmmo: null
+    },
+    source: '', snapReady: false, camReady: false, overlayOn: false,
+    lastTouch: 0, taps: [], cleaned: false, guard: '', disarmedAt: 0, patched: 1,
+    recoil: {}, lastShot: null, shotIdx: 0, lastGun: -1, lastShotAt: 0,
+    compP: 0, compY: 0, compHold: 0,
+    lastAs: null, lastAm: null, fireSrc: 'none', reason: 'standby', teamGuess: false, eye: [0, 1.55, 0], types: {},
+    targets: new Map()          // pid -> last time we locked it (for hit inference)
+  };
 
-  function eyePos() {
-    const m = S.me;
-    if (!m) return null;
-    // dead-reckon from the snapshot tick to now; the server will use its own newer position anyway
-    const dt = clamp((nowMs() - m.at) / 1000, 0, 0.18);
-    return [m.x + m.vx * dt, m.y + eyeH(m.flags) + 0.0, m.z + m.vz * dt];
+  // wire model
+  // the panel's saved settings are a second channel: even when postMessage never lands, the saved
+  // aim/esp/recoil flags still apply, so the aimbot cannot be silently switched off.
+  try {
+    const saved = JSON.parse((typeof localStorage !== 'undefined' && localStorage.getItem('durnitiSettings')) || '{}');
+    if (saved && typeof saved === 'object') Object.assign(S.settings, saved);
+  } catch (e) {}
+  Object.assign(S.settings, { aim: true, __v: 9 });
+
+  const W = {
+    rows: new Map(), mates: new Set(), sideHist: new Set(), facSplit: 0, bots: new Map(), names: new Map(), prevHp: new Map(),
+    room: null, you: -1, team: -1,
+    lastSnap: 0, snapN: 0, snapHz: 0, events: {}, lastMe: null
+  };
+
+  // renderer model
+  const R = { cams: new Map(), cam: null, camAt: 0, bones: new Map(), boneKind: new WeakMap(), hookLog: [], camCalls: 0, path: 'none' };
+
+  // ============================================================ socket seam (1 native, masked)
+  const nativeSend = WebSocket.prototype.send;
+  const tapped = new WeakSet();
+  let sock = null;                                   // the socket that carries the game's own input
+  try {
+    WebSocket.prototype.send = function (data) {
+      try {
+        if (!tapped.has(this)) { tapped.add(this); this.addEventListener('message', ev => { try { onInbound(ev.data); } catch (e) {} }); }
+        if (typeof data === 'string' && data.charCodeAt(0) === 52 && data.slice(0, 3) === '42[') {
+          sock = this;
+          data = onOutbound(data);
+        }
+      } catch (e) {}
+      return nativeSend.call(this, data);
+    };
+    WebSocket.prototype.send.toString = () => 'function send() { [native code] }';
+  } catch (e) {}
+
+  // ============================================================ inbound wire
+  function onInbound(raw) {
+    let str = typeof raw === 'string' ? raw : null;
+    if (!str) return;
+    let arr = null;
+    if (str.charCodeAt(0) === 52) {                        // socket.io "42[...]"
+      if (str.slice(0, 2) !== '42') return;
+      try { arr = JSON.parse(str.slice(2)); } catch (e) { return; }
+    } else if (str.charCodeAt(0) === 91) {                 // lane socket: bare ["ev", payload]
+      try { arr = JSON.parse(str); } catch (e) { return; }
+    }
+    if (!Array.isArray(arr) || typeof arr[0] !== 'string') return;
+    const ev = arr[0], pl = arr[1];
+    W.events[ev] = (W.events[ev] || 0) + 1;
+
+    if (ev === 's') return onSnap(pl);
+    if (ev === 'room' || ev === 'init' || ev === 'pick') return onRoom(ev, pl);
+    if (ev === 'dguard' || ev === 'warn' || ev === 'kick' || ev === 'ban') return guardTrip(ev, pl);
   }
-  function clientAim() {
-    const a = S.sentAims[S.sentAims.length - 1];
-    if (a && nowMs() - a.at < 400) return { yaw: a.yaw, pitch: a.pitch, fresh: true, src: 'in' };
-    if (S.me) return { yaw: S.me.yaw, pitch: S.me.pitch, fresh: false, src: 'snap' };
-    return null;
+
+  function onRoom(ev, pl) {
+    if (!pl || typeof pl !== 'object') return;
+    if (ev === 'room') { W.room = pl; if (W.mates) W.mates.clear(); if (W.sideHist) W.sideHist.clear(); }
+    const y = pl.you;
+    if (typeof y === 'number' && y >= 0) W.you = y;
+    else if (y && typeof y === 'object' && typeof y.pid === 'number') W.you = y.pid;
+    if (Array.isArray(pl.roster)) {
+      for (const e of pl.roster) {
+        if (!e) continue;
+        const id = Number(e.pid ?? e.id ?? e.p);
+        const nm = e.name ?? e.nm ?? e.n ?? e.nick;
+        if (Number.isFinite(id) && typeof nm === 'string' && nm) W.names.set(id, String(nm).slice(0, 16));
+      }
+    }
+    S.source = 'room' + (W.you >= 0 ? ' pid ' + W.you : '');
   }
 
-  // ---------------------------------------------------------------- snapshot
-  function ingestSnap(s) {
-    if (!s || !Array.isArray(s.p)) return;
+  function onSnap(s) {
+    if (!s || typeof s !== 'object') return;
     const t = nowMs();
-    S.snapN++;
-    if (t - S.snapAt > 1000) { S.snapHz = Math.round(S.snapN * 1000 / (t - S.snapAt)); S.snapN = 0; S.snapAt = t; }
-    S.snapT = typeof s.t === 'number' ? s.t : 0;
+    if (W.lastSnap && t - W.lastSnap > 0) {
+      const hz = 1000 / Math.max(1, t - W.lastSnap);
+      W.snapHz = Math.round(W.snapHz * 0.7 + Math.min(60, hz) * 0.3);
+    }
+    W.lastSnap = t; W.snapN++; S.snapCount = W.snapN; S.snapReady = true;
+    if (!S.firstSnapAt) S.firstSnapAt = t;
+    S.source = 'wire';
+
     const me = (s.me && typeof s.me === 'object') ? s.me : null;
     if (me) {
-      S.meKeys = Object.keys(me);
-      for (const k of ['pid', 'id', 'self', 'you']) if (typeof me[k] === 'number' && me[k] >= 0) S.snapMePid = me[k];
-    }
-    if (me && typeof me.tm === 'number') S.myTeam = me.tm;
-
-    const rows = [], seen = new Set();
-    for (const r of s.p) {
-      if (!Array.isArray(r) || r.length < 8) continue;
-      rows.push({
-        pid: r[0], x: r[1], y: r[2], z: r[3], yaw: r[4], pitch: r[5], hp: r[6], flags: r[7],
-        slot: r[8], emote: r[9], faction: r[10], team: r[12], optic: r[13], gun: r[14]
-      });
-      seen.add(r[0]);
-    }
-    // shadow motion for every pid (self included — this is what v1.0 got wrong)
-    for (const r of rows) {
-      const sh = S.shadow.get(r.pid) || { at: 0, hx: r.x, hz: r.z, vx: 0, vz: 0, ok: false };
-      const dt = sh.at ? (t - sh.at) / 1000 : 0;
-      if (dt > 0.02 && dt < 1.5) {
-        const nvx = (r.x - sh.hx) / dt, nvz = (r.z - sh.hz) / dt;
-        if (Math.hypot(nvx, nvz) < 40) {
-          sh.ivx = nvx; sh.ivz = nvz;                                   // instantaneous: matches me.vx exactly
-          sh.vx = sh.vx * 0.55 + nvx * 0.45; sh.vz = sh.vz * 0.55 + nvz * 0.45;
-          sh.ok = true;
-        }
-      }
-      sh.hx = r.x; sh.hz = r.z; sh.at = t; sh.y = r.y; sh.flags = r.flags;
-      S.shadow.set(r.pid, sh);
-    }
-    for (const pid of [...S.shadow.keys()]) if (!seen.has(pid)) S.shadow.delete(pid);
-
-    if (S.myPid >= 0 && seen.has(S.myPid)) S.missN = 0;
-    else S.missN = (S.missN || 0) + 1;
-    if (S.myPid < 0 ? S.missN >= 1 : S.missN >= 3) {
-      const got = resolveSelf(rows, me, t);
-      if (got >= 0) { S.myPid = got; S.missN = 0; }
+      W.lastMe = me;
+      if (typeof me.tm === 'number' && me.tm >= 0) W.team = me.tm;
+      if (Number.isFinite(me.hp)) S.stats.hp = me.hp;
+      if (Number.isFinite(me.mhp)) S.stats.mhp = me.mhp;
+      const gun = Number.isFinite(S.lastGun) ? S.lastGun : 0;
+      const am = Array.isArray(me.am) ? me.am[gun] : (typeof me.am === 'number' ? me.am : null);
+      S.stats.serverAmmo = Number.isFinite(am) ? am : null;
+      S.stats.ammo = S.stats.serverAmmo;
+      // two fire signals that do not depend on the act packet: the acked shot counter and the mag
+      const as = Number.isFinite(me.as) ? me.as : null;
+      if (as !== null && S.lastAs !== null && as > S.lastAs) { S.lastShotAt = nowMs(); S.fireSrc = 'me.as'; }
+      if (as !== null) S.lastAs = as;
+      if (S.stats.serverAmmo !== null && S.lastAm !== null && S.stats.serverAmmo < S.lastAm) { S.lastShotAt = nowMs(); if (S.fireSrc === 'none') S.fireSrc = 'me.am'; }
+      if (S.stats.serverAmmo !== null) S.lastAm = S.stats.serverAmmo;
     }
 
-    for (const row of rows) {
-      if (row.pid === S.myPid) {
-        const sh = S.shadow.get(row.pid);
-        S.me = {
-          x: row.x, y: row.y, z: row.z, yaw: row.yaw, pitch: row.pitch, flags: row.flags,
-          team: row.team, at: t, vx: sh ? sh.vx : 0, vz: sh ? sh.vz : 0
+    const prevRows = new Map(W.rows);
+    W.rows.clear();
+    if (Array.isArray(s.p)) {
+      for (const r of s.p) {
+        if (!Array.isArray(r) || r.length < 8) continue;
+        const pid = r[0] | 0;
+        const row = {
+          pid, x: +r[1], y: +r[2], z: +r[3], yaw: +r[4], pitch: +r[5], hp: +r[6], flags: r[7] | 0,
+          slot: r[8] | 0, team: Number.isFinite(r[12]) ? r[12] | 0 : -1, gun: r[14] | 0,
+          fac: Number.isFinite(r[10]) ? r[10] | 0 : -1,
+          vx: 0, vz: 0, at: t
         };
-        S.myTeam = row.team; S.myFaction = row.faction;
-        continue;
+        const prev = prevRows.get(pid);
+        if (prev) { const dt = Math.max(0.01, W.snapHz > 0 ? 1 / W.snapHz : 0.06); row.vx = (row.x - prev.x) / dt; row.vz = (row.z - prev.z) / dt; }
+        W.rows.set(pid, row);
       }
-      const p = S.players.get(row.pid) || { pid: row.pid };
-      const sh = S.shadow.get(row.pid);
-      p.vx = sh ? sh.vx : 0; p.vz = sh ? sh.vz : 0; p.at = t;
-      p.x = row.x; p.y = row.y; p.z = row.z;
-      p.yaw = row.yaw; p.pitch = row.pitch; p.hp = row.hp; p.flags = row.flags;
-      p.team = row.team; p.faction = row.faction; p.gun = row.gun; p.slot = row.slot; p.bot = false;
-      S.players.set(row.pid, p);
     }
-    for (const pid of [...S.players.keys()]) if (!seen.has(pid)) S.players.delete(pid);
-
-    const bseen = new Set();
-    if (Array.isArray(s.n)) for (const r of s.n) {
-      if (!Array.isArray(r) || r.length < 6) continue;
-      const id = r[0]; bseen.add(id);
-      const b = S.bots.get(id) || { id };
-      const sh = S.shadow.get('b' + id) || { at: 0, hx: r[2], hz: r[4], vx: 0, vz: 0 };
-      const dt = sh.at ? (t - sh.at) / 1000 : 0;
-      if (dt > 0.02 && dt < 1.5) {
-        sh.vx = sh.vx * 0.55 + ((r[2] - sh.hx) / dt) * 0.45;
-        sh.vz = sh.vz * 0.55 + ((r[4] - sh.hz) / dt) * 0.45;
+    if (Array.isArray(s.n)) {
+      W.bots.clear();
+      for (const r of s.n) if (Array.isArray(r) && r.length >= 4) W.bots.set(r[0] | 0, { id: r[0] | 0, x: +r[1], y: +r[2], z: +r[3], flags: r[4] | 0, hp: r[5] ?? 100, at: t });
+    }
+    // team fallback: our own row
+    if (W.team < 0 && W.you >= 0) { const meRow = W.rows.get(W.you); if (meRow) W.team = meRow.team; }
+    // injected into a match that already started? the `room` packet is long gone, so recognise our own
+    // body as the only row standing where the camera is - a metre of slack, never more.
+    if (W.you < 0 && W.rows.size) {
+      const vb = viewBasis();
+      if (vb.exact) {
+        let best = -1, bd = 2.6;
+        for (const r of W.rows.values()) { const d = Math.hypot(r.x - vb.pos[0], r.z - vb.pos[2]); if (d < bd) { bd = d; best = r.pid; } }
+        if (best >= 0) { W.you = best; const mr = W.rows.get(best); if (mr && W.team < 0) W.team = mr.team; S.source = 'self@cam'; }
       }
-      sh.hx = r[2]; sh.hz = r[4]; sh.at = t; S.shadow.set('b' + id, sh);
-      b.x = r[2]; b.y = r[3] || 0; b.z = r[4]; b.yaw = r[5];
-      b.flags = (r[7] & 8) ? FLAG.DEAD : 0; b.hp = 100; b.vx = sh.vx; b.vz = sh.vz;
-      b.bot = true; b.team = -99;
-      S.bots.set(id, b);
     }
-    for (const id of [...S.bots.keys()]) if (!bseen.has(id)) S.bots.delete(id);
-
-    if (Array.isArray(s.ev)) learnRecoil(s.ev);
+    const facSeen = new Set();
+    for (const r of W.rows.values()) { if (r.fac >= 0) facSeen.add(r.fac); if (facSeen.size > 8) break; }
+    W.facSplit = facSeen.size;
+    // trace events: recoil learning + hit inference
+    if (Array.isArray(s.ev)) for (const e of s.ev) { if (Array.isArray(e) && e[0] === 'tr') onTrace(e); }
+    inferHits(t);
   }
 
-  // ---------------------------------------------------------------- who am I
-  // Signals, strongest first. Any single one resolves it; ties keep the previous answer.
-  function resolveSelf(rows, me, t) {
-    if (!rows.length) return S.myPid;
-    S.selfTries++;
-    const prev = S.me;
-    const cam = (S.cam && t - S.camAt < 250) ? S.cam : null;
-    const scored = [];
-    for (const r of rows) {
-      let sc = 0, why = '';
-      // 1. the server named us outright (hello ack, room payload, or me.pid in the snapshot)
-      if (S.helloPid >= 0 && r.pid === S.helloPid) { sc += 900; why += 'hello '; }
-      if (S.roomPid >= 0 && r.pid === S.roomPid) { sc += 900; why += 'room '; }
-      if (S.snapMePid >= 0 && r.pid === S.snapMePid) { sc += 900; why += 'me.pid '; }
-      // 2. the server echoes our own 4-dp aim back in our row
-      for (let i = S.sentAims.length - 1; i >= 0; i--) {
-        const a = S.sentAims[i];
-        if (t - a.at > 500) break;
-        const dy0 = Math.abs(wrapPi(r.yaw - a.yaw)), dp0 = Math.abs(r.pitch - a.pitch);
-        if (dy0 < 6e-4 && dp0 < 6e-4) { sc += 420; why += 'echo '; break; }
-        if (dy0 < 0.012 && dp0 < 0.012) { sc += 90; why += 'echo~ '; }
-      }
-      // 3. any live eye camera sits inside this row
-      {
-        const eye = r.y + eyeH(r.flags);
-        for (const v of S.camMap.values()) {
-          if (t - v.at > 300) continue;
-          const d = Math.hypot(r.x - v.c.px, r.z - v.c.pz);
-          const dy = Math.abs(eye - v.c.py);
-          if (d < 1.2 && dy < 0.8) { sc += 360; why += 'cam '; break; }
+  function onTrace(e) {
+    const pid = e[1] | 0;
+    if (pid !== W.you) return;
+    const sh = S.lastShot;
+    if (!sh || nowMs() - sh.at > 400) return;
+    const dx = (+e[2]) - sh.eye[0], dy = (+e[3]) - sh.eye[1], dz = (+e[4]) - sh.eye[2];
+    const d = Math.hypot(dx, dy, dz);
+    if (!(d > 2)) return;
+    const trYaw = Math.atan2(-dx, -dz), trPitch = Math.asin(dy / d);
+    const ry = wrapPi(trYaw - sh.yaw), rp = trPitch - sh.pitch;
+    if (Math.abs(ry) > 0.25 || Math.abs(rp) > 0.25) return;      // not our bullet
+    const g = sh.gun | 0, i = Math.min(4, sh.idx | 0);
+    const cell = S.recoil[g] || (S.recoil[g] = []);
+    const c = cell[i] || (cell[i] = { y: 0, p: 0, n: 0 });
+    c.y = c.y + (ry - c.y) * 0.35;
+    c.p = c.p + (rp - c.p) * 0.35;
+    c.n++;
+  }
+
+  // recoil: learned cells first, then a per-weapon default so "no recoil" works from shot one.
+  const RECOIL_DEF = [0.0072, 0.0080, 0.0090, 0.0075, 0.0110, 0.0060, 0.0105];   // ar br dmr lmg sg pistol rev
+  function recoilOf(gun, idx) {
+    if (!S.settings.noRecoil) return { y: 0, p: 0 };
+    const cell = S.recoil[gun | 0];
+    const c = cell && cell[Math.min(4, idx | 0)];
+    if (c && c.n >= 2) return { y: c.y, p: c.p };
+    const k = 1 + Math.min(6, idx | 0) * 0.55;
+    return { y: 0.0009 * ((idx | 0) % 2 ? 1 : -1) * k, p: (RECOIL_DEF[gun | 0] || 0.0075) * k };
+  }
+
+  // a target we locked recently that just lost hp = a hit. If we were aiming at the skull and the
+  // damage is big enough to be a head multiplier, count it as a head.
+  function inferHits(t) {
+    for (const [pid, row] of W.rows) {
+      const prev = W.prevHp.get(pid);
+      if (Number.isFinite(prev) && row.hp < prev - 0.5) {
+        const seen = S.targets.get(pid);
+        if (seen && t - seen < 1800) {
+          S.stats.hits++;
+          if (S.lastShot && S.lastShot.head) S.stats.heads++;
         }
       }
-      // 4. motion continuity from the previous frame
-      if (prev) {
-        const d = Math.hypot(r.x - prev.x, r.z - prev.z);
-        if (d < 6) { sc += 140 - d * 15; why += 'cont '; }
-      }
-      // 5. velocity signature from the me block
-      const sh = S.shadow.get(r.pid);
-      if (me && typeof me.vx === 'number' && sh && sh.ok) {
-        const dv = Math.hypot(sh.ivx - me.vx, sh.ivz - me.vz);
-        if (dv < 0.9) { sc += 110 - dv * 60; why += 'vel '; }
-      }
-      // 6. same team as the me block (weak: whole team matches)
-      if (me && typeof me.tm === 'number' && r.team === me.tm) sc += 8;
-      // 7. prefer the row we already believe in, all else equal
-      if (r.pid === S.myPid) sc += 30;
-      scored.push({ pid: r.pid, sc, why: why.trim() });
+      W.prevHp.set(pid, row.hp);
     }
-    scored.sort((a, b) => b.sc - a.sc);
-    const best = scored[0];
-    if (!best) return S.myPid;
-    const second = scored[1] ? scored[1].sc : -1;
-    if (best.sc >= 100 && (best.sc - second) >= 30) {
-      if (CFG.debug && best.pid !== S.myPid) S.err = 'self=' + best.pid + ' (' + best.why + ')';
-      return best.pid;
-    }
-    return S.myPid;
   }
 
-  // ---------------------------------------------------------------- recoil learning
-  function learnRecoil(ev) {
-    if (!CFG.recoilComp) return;
-    for (const e of ev) {
-      if (!Array.isArray(e) || e[0] !== 'tr' || e.length < 6) continue;
-      if (!S.shots.length) continue;
-      const shot = S.shots.shift();
-      const gun = e[5], o = shot.eye;
-      const dx = e[2] - o[0], dy = e[3] - o[1], dz = e[4] - o[2];
-      if (Math.hypot(dx, dy, dz) < 1.5) continue;
-      const obs = dirToAngles(dx, dy, dz);
-      const dyaw = wrapPi(obs.yaw - shot.yaw), dpitch = obs.pitch - shot.pitch;
-      if (Math.abs(dyaw) > 0.25 || Math.abs(dpitch) > 0.25) continue;
-      const tbl = S.recoil[gun] || (S.recoil[gun] = []);
-      const i = clamp(shot.idx, 0, 29);
-      const cell = tbl[i] || (tbl[i] = { y: 0, p: 0, n: 0 });
-      cell.n++;
-      const k = Math.max(0.06, 1 / Math.min(cell.n, 24));
-      cell.y += (dyaw - cell.y) * k;
-      cell.p += (dpitch - cell.p) * k;
-    }
-    if (S.shots.length > 24) S.shots.splice(0, S.shots.length - 24);
-  }
-  function recoilOf(gun, idx) {
-    if (!CFG.recoilComp) return { y: 0, p: 0 };
-    const tbl = S.recoil[gun];
-    const cell = tbl && tbl[clamp(idx, 0, 29)];
-    if (!cell || cell.n < 3) return { y: 0, p: 0 };
-    return { y: clamp(cell.y, -0.06, 0.06), p: clamp(cell.p, -0.10, 0.10) };
-  }
-
-  // ---------------------------------------------------------------- human profile
-  // A fixed 14 deg / 110 ms makes every install fingerprint-identical. These are drawn once per
-  // session from a seeded PRNG and then varied +-15% per shot, so no two sessions share a signature.
-  const mulberry = a => () => {
-    a = a + 0x6D2B79F5 | 0;
-    let t = Math.imul(a ^ a >>> 15, 1 | a);
-    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-    return ((t ^ t >>> 14) >>> 0) / 4294967296;
-  };
-  const rnd = mulberry((Date.now() ^ (Math.random() * 1e9)) | 0);
-  const jit = (v, pct) => v * (1 + (rnd() * 2 - 1) * pct);
-  function profile() {
-    if (!S.prof) S.prof = {
-      react: 85 + rnd() * 75,        // 85-160 ms reaction
-      turn: 9 + rnd() * 9,           // 9-18 deg of correction per input packet
-      miss: 0.06 + rnd() * 0.10,     // 6-16% of shots deliberately off target
-      jitter: 0.08 + rnd() * 0.20,
-      speed: 0.75 + rnd() * 0.2
-    };
-    return S.prof;
-  }
-  const H = () => (CFG.humanize
-    ? (CFG.profileAuto ? profile() : { react: CFG.reactMs, turn: CFG.turnCap, miss: CFG.missPct / 100, jitter: CFG.jitter, speed: CFG.smooth })
-    : { react: 0, turn: 180, miss: 0, jitter: 0, speed: 1 });
-
-  // rig vocabulary. Mixamo (what this game ships) plus the usual Blender/Rigify spellings, so the
-  // skeleton survives a reskin without a code change.
-  const BONE_KIND = nm => {
-    if (/head\s*(top|end)|headtop/i.test(nm)) return 2;          // crown
-    if (/head/i.test(nm)) return 1;                               // jaw / skull base
-    if (/neck/i.test(nm)) return 3;
-    if (/spine\s*2|spine1|chest/i.test(nm)) return 4;
-    if (/hips|pelvis/i.test(nm)) return 5;
-    if (/left.*(hand|wrist)/i.test(nm)) return 6;
-    if (/right.*(hand|wrist)/i.test(nm)) return 7;
-    if (/left.*(foot|toe|ankle)/i.test(nm)) return 8;
-    if (/right.*(foot|toe|ankle)/i.test(nm)) return 9;
-    return 0;
-  };
-
-  // one snapshot row + the nearest live skeleton = the whole figure in world space
-  function rigOf(p) {
-    if (!CFG.boneAim || !S.bones.size) return null;
-    const t = nowMs(), out = {};
-    for (const b of S.bones.values()) {
-      if (t - b.at > 320) continue;
-      if (Math.hypot(b.x - p.x, b.z - p.z) > 1.5) continue;
-      if (Math.abs(b.y - p.y) > 2.6) continue;
-      const cur = out[b.k];
-      if (!cur || Math.abs(b.y - p.y) < Math.abs(cur.y - p.y)) out[b.k] = b;
-    }
-    return out[1] ? out : null;
-  }
-
-  // ---------------------------------------------------------------- targeting
-  function predict(p) {
-    const lead = CFG.leadMs / 1000;
-    return [p.x + p.vx * lead, p.y, p.z + p.vz * lead];
-  }
-  function candidates() {
-    const out = [];
-    for (const p of S.players.values()) {
-      if (p.flags & FLAG.DEAD) continue;
-      if (p.team === S.myTeam) continue;
-      out.push(p);
-    }
-    if (CFG.aimBots) for (const b of S.bots.values()) { if (!(b.flags & FLAG.DEAD)) out.push(b); }
-    return out;
-  }
-  // nearest live head/crown bone to a snapshot row: the rig stands exactly on the player, so a
-  // 1.4 m horizontal match is unambiguous even with ten players in one street.
-  function boneTarget(p) {
-    if (!CFG.boneAim || !S.bones.size) return null;
-    const t = nowMs();
-    let base = null, crown = null, bd = 1.4, cd = 1.4;
-    for (const b of S.bones.values()) {
-      if (t - b.at > 320) continue;
-      const d = Math.hypot(b.x - p.x, b.z - p.z);
-      if (b.k === 1) { if (d < bd) { bd = d; base = b; } }
-      else if (d < cd) { cd = d; crown = b; }
-    }
-    if (!base || Math.abs(base.y - p.y) > 2.4) return null;
-    S.boneHits++; S.boneAt = t;
-    const hh = clamp(Number(CFG.headHeight) || 0.55, 0, 1);
-    if (crown && crown.y > base.y + 0.02) {
-      return { x: base.x + (crown.x - base.x) * hh, y: base.y + (crown.y - base.y) * hh, z: base.z + (crown.z - base.z) * hh, bone: true };
-    }
-    return { x: base.x, y: base.y + 0.12 + 0.10 * hh, z: base.z, bone: true };
-  }
-
-  function pickTarget(baseYaw, basePitch) {
-    const eye = eyePos();
-    if (!eye) return null;
-    let best = null, bestScore = Infinity;
-    for (const p of candidates()) {
-      const [px, , pz] = predict(p);
-      const bt = CFG.aimBone === 'head' ? boneTarget(p) : null;
-      const tx = bt ? bt.x : px, tz = bt ? bt.z : pz;
-      const ty = bt ? bt.y : p.y + (CFG.aimBone === 'chest' ? 1.15 : headH(p.flags));
-      const dx = tx - eye[0], dy = ty - eye[1], dz = tz - eye[2];
-      const dist = Math.hypot(dx, dy, dz);
-      if (dist < 0.6 || dist > CFG.maxDist) continue;
-      const a = dirToAngles(dx, dy, dz);
-      const off = angBetween(baseYaw, basePitch, a.yaw, a.pitch);
-      if (off > CFG.aimFov) continue;
-      const score = off + dist * 0.02;
-      if (score < bestScore) { bestScore = score; best = { p, yaw: a.yaw, pitch: a.pitch, dist, off }; }
-    }
-    return best;
-  }
-  function computeAim(baseYaw, basePitch, gun, idx) {
-    const t = pickTarget(baseYaw, basePitch);
-    if (!t) { S.target = null; return null; }
-    S.tgts++;
-    // reaction time: a target is not snapped onto the instant it is first seen. Tracked per pid so
-    // a crowded scene (two enemies trading "best") can never stall the lock permanently.
-    const pid = t.p.pid ?? t.p.id ?? null;
-    const now = nowMs();
-    S.lockPid = pid;
-    const h = H();
-    if (h.react > 0 && pid != null) {
-      const seen = S.seenPids.get(pid);
-      if (seen === undefined) {
-        S.seenPids.set(pid, now);
-        if (S.seenPids.size > 32) { let ok = null, ot = Infinity; for (const [k, v] of S.seenPids) if (v < ot) { ot = v; ok = k; } if (ok !== null) S.seenPids.delete(ok); }
-        S.target = pid; return null;
-      }
-      if (now - seen < jit(h.react, 0.15)) { S.target = pid; return null; }
-    }
-    let yaw = t.yaw, pitch = t.pitch;
-    const rc = recoilOf(gun, idx);
-    yaw -= rc.y; pitch -= rc.p;
-    let dy = wrapPi(yaw - baseYaw), dp = pitch - basePitch;
-    const capDeg = CFG.humanize ? Math.min(CFG.maxOffset, Math.max(1, jit(h.turn, 0.15))) : CFG.maxOffset;
-    const maxOff = capDeg * D2R, mag = Math.hypot(dy, dp);
-    if (mag > maxOff) { const k = maxOff / mag; dy *= k; dp *= k; }
-    if (h.speed < 1) { dy *= h.speed; dp *= h.speed; }
-    yaw = baseYaw + dy; pitch = clamp(basePitch + dp, -CFG.pitchClamp, CFG.pitchClamp);
-    const miss = Math.max(CFG.missChance, h.miss);
-    if (rnd() < miss) { yaw += (rnd() - 0.5) * 3 * D2R; pitch += (rnd() - 0.5) * 3 * D2R; }
-    const jd = Math.max(CFG.jitter, h.jitter) * D2R;
-    if (jd > 0) { yaw += (rnd() - 0.5) * jd; pitch += (rnd() - 0.5) * jd; }
-    S.target = t.p.pid ?? t.p.id ?? null;
-    return { yaw, pitch, target: t };
-  }
-
-  // ---------------------------------------------------------------- wire
-  const r4 = v => Math.round(v * 1e4) / 1e4;
+  // ============================================================ outbound wire: aim
   function onOutbound(str) {
-    if (str.slice(0, 2) !== '42') return str;
+    S.stats.outSeen = (S.stats.outSeen || 0) + 1;
     let arr;
     try { arr = JSON.parse(str.slice(2)); } catch (e) { return str; }
     if (!Array.isArray(arr) || typeof arr[0] !== 'string') return str;
+    S.types = S.types || {};
+    S.types[arr[0]] = (S.types[arr[0]] || 0) + 1;
 
     if (arr[0] === 'in' && Array.isArray(arr[1])) {
       const p = arr[1];
-      const yaw = Number(p[3]), pitch = Number(p[4]);
-      if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return str;
-      let changed = false;
-      if (CFG.master && CFG.aim && CFG.aimKeyMode === 'always') {
-        const aim = computeAim(yaw, pitch, S.lastGun, S.shotIdx);
-        if (aim) {
-          const mz = Number(p[2]) || 0, mx = Number(p[1]) || 0;
-          const s0 = Math.sin(yaw), c0 = Math.cos(yaw);
-          const d = -s0 * mz + c0 * mx, f = -c0 * mz - s0 * mx;
-          const s1 = Math.sin(aim.yaw), c1 = Math.cos(aim.yaw);
-          p[2] = r4(-(s1 * d + c1 * f));
-          p[1] = r4(c1 * d - s1 * f);
-          p[3] = r4(aim.yaw); p[4] = r4(aim.pitch);
-          changed = true;
-        }
+      const yaw = +p[3], pitch = +p[4];
+      if (!Number.isFinite(yaw) || !Number.isFinite(pitch) || S.guard) return str;
+      // the view is snapped while the trigger is down (so the crosshair really moves), and the
+      // accumulated recoil is subtracted from every input until it decays - that is "no recoil".
+      const firing = nowMs() - S.lastShotAt < Math.max(160, S.settings.fireHold);
+      const wantAim = S.settings.aim;          // one switch: the lock lives inside the aimbot
+      S.lastIn = { p: p.slice(), at: nowMs() };
+      S.seqOut = Math.max(S.seqOut || 0, p[0] | 0);
+      const wantComp = S.settings.noRecoil && S.compHold > 0;
+      if (!wantAim && !wantComp) return str;
+      let ny = yaw, np = pitch, did = false;
+      if (wantAim) {
+        const aim = aimFor(yaw, pitch, S.shotIdx, firing);
+        if (aim) { ny = aim.yaw; np = aim.pitch; did = true; S.stats.inLock = (S.stats.inLock || 0) + 1; }
       }
-      // remember what the server will echo back — this is the self-pid fingerprint
-      const t = nowMs();
-      S.sentAims.push({ yaw: Number(p[3]), pitch: Number(p[4]), at: t });
-      if (S.sentAims.length > 48) S.sentAims.shift();
-      if (changed) S.wire++;
-      return changed ? '42' + JSON.stringify(arr) : str;
+      if (wantComp) {
+        ny -= S.compY; np = clamp(np - S.compP, -1.54, 1.54);
+        S.compP *= 0.82; S.compY *= 0.82; if (--S.compHold <= 0) { S.compP = 0; S.compY = 0; }
+        did = true;
+      }
+      if (!did) return str;
+      const mz = +p[2] || 0, mx = +p[1] || 0;
+      const s0 = Math.sin(yaw), c0 = Math.cos(yaw);
+      const d = -s0 * mz + c0 * mx, f = -c0 * mz - s0 * mx;      // world-space move vector
+      const s1 = Math.sin(ny), c1 = Math.cos(ny);
+      p[1] = r4(c1 * d - s1 * f);
+      p[2] = r4(-(s1 * d + c1 * f));
+      p[3] = r4(ny); p[4] = r4(np);
+      return '42' + JSON.stringify(arr);
     }
 
-    if (arr[0] === 'act' && Array.isArray(arr[1]) && arr[1][0] === 'f') {
-      S.fires++;
-      if (!CFG.master || !CFG.aim) return str;
-      const act = arr[1];
-      const yaw = Number(act[3]), pitch = Number(act[4]);
+    // fire can arrive as ["act",["f",...]] (the documented shape), ["act",{k:"f",...}] or ["f",...].
+    let act = null;
+    if (arr[0] === 'act' && Array.isArray(arr[1]) && arr[1][0] === 'f') act = arr[1];
+    else if (arr[0] === 'f' && Array.isArray(arr[1])) act = arr[1];
+    else if (arr[0] === 'act' && arr[1] && typeof arr[1] === 'object' && !Array.isArray(arr[1]) && arr[1].k === 'f') act = arr[1].a;
+    if (Array.isArray(act)) {
+      S.stats.shots++;
+      const gun = act[1] | 0;
+      let yaw = +act[3], pitch = +act[4];
       if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return str;
-      const gun = Number(act[1]);
       const t = nowMs();
       S.shotIdx = (gun === S.lastGun && t - S.lastShotAt < 450) ? S.shotIdx + 1 : 0;
       S.lastGun = gun; S.lastShotAt = t;
-      const aim = computeAim(yaw, pitch, gun, S.shotIdx);
-      if (!aim) return str;
+      if (S.guard || (!S.settings.aim && !S.settings.noRecoil)) return str;
+
       const eye = eyePos();
-      if (eye) { S.shots.push({ eye, yaw: aim.yaw, pitch: aim.pitch, idx: S.shotIdx }); if (S.shots.length > 24) S.shots.shift(); }
-      act[3] = r4(aim.yaw); act[4] = r4(aim.pitch);
-      S.locks++; S.lastAim = aim;
-      if (CFG.debug) S.err = 'lock #' + S.target + ' d=' + aim.target.dist.toFixed(1);
+      let moved = false, pid = null, head = false;
+      S.fireSrc = 'act';
+      if (S.settings.aim) {
+        const aim = aimFor(yaw, pitch, S.shotIdx, true);     // a shot is always a hard lock
+        if (aim) { yaw = aim.yaw; pitch = aim.pitch; pid = aim.pid; head = aim.head; moved = true; S.stats.locks++; S.targets.set(pid, t); }
+      }
+      const rc = recoilOf(gun, S.shotIdx);
+      if (rc.y || rc.p) {
+        yaw -= rc.y; pitch = clamp(pitch - rc.p, -1.54, 1.54); moved = true; S.stats.comp++;
+        S.compY += rc.y; S.compP += rc.p; S.compHold = 8;        // carried into the following inputs
+      }
+      if (!moved) return str;
+      act[3] = r4(yaw); act[4] = r4(pitch);
+      S.lastShot = { at: t, eye, yaw: r4(yaw), pitch: r4(pitch), gun, idx: S.shotIdx, head, pid };
       return '42' + JSON.stringify(arr);
     }
     return str;
   }
+  const r4 = v => Math.round(v * 1e4) / 1e4;
 
-  function onInbound(data) {
-    if (typeof data !== 'string') return;
-    if (data.slice(0, 2) !== '42') {
-      if (data.slice(0, 2) === '43') {
-        const m = /^43\d+(\[.*)$/.exec(data);
-        if (m) { try { const a = JSON.parse(m[1]); if (Array.isArray(a) && a[0] && typeof a[0].me === 'number') S.helloPid = a[0].me; } catch (e) {} }
-      }
-      return;
-    }
-    let arr;
-    try { arr = JSON.parse(data.slice(2)); } catch (e) { return; }
-    if (!Array.isArray(arr)) return;
-    const ev = arr[0];
-    S.events[ev] = (S.events[ev] || 0) + 1;
-    if (ev === 's') ingestSnap(arr[1]);
-    else if (ev === 'room' || ev === 'init' || ev === 'pick') {
-      const pl = arr[1];
-      if (pl && typeof pl === 'object') {
-        if (ev === 'room') S.room = pl;
-        if (ev === 'init') S.initPl = pl;
-        for (const k of ['you', 'me', 'pid', 'self', 'id']) {
-          const v = pl[k];
-          if (typeof v === 'number' && v >= 0) { S.roomPid = v; if (CFG.debug) S.err = 'room.' + k + '=' + v; }
-        }
-        if (typeof pl.you === 'object' && pl.you && typeof pl.you.pid === 'number') S.roomPid = pl.you.pid;
-        if (Array.isArray(pl.roster)) {
-          for (const e of pl.roster) {
-            if (!e) continue;
-            const id = Number(e.pid ?? e.id ?? e.p);
-            const nm2 = e.name ?? e.nm ?? e.n ?? e.nick;
-            if (Number.isFinite(id) && typeof nm2 === 'string' && nm2) S.names.set(id, nm2.slice(0, 18));
-          }
-          S.nameCount = S.names.size;
-        }
-      }
-    }
-    else if (ev === 'dguard') { S.guard = String((arr[1] && arr[1].k) || 'flag'); S.err = 'DGUARD ' + S.guard; guardTrip('dguard:' + S.guard); }
-    else if (ev === 'warn') { S.guard = 'warn'; S.err = 'DGUARD warn ' + JSON.stringify(arr[1]).slice(0, 80); guardTrip('warn'); }
-    else if (ev === 'kick' || ev === 'ban') { S.guard = ev; guardTrip(ev); }
-  }
-
-  // ---------------------------------------------------------------- dguard
-  // No packet trick beats a server-side check: the host owns position, ammo and hit registration,
-  // and it can compare your accuracy against everyone else's. What can save an account is (a) never
-  // tripping the client-side tells and (b) going inert the instant the guard channel speaks.
-  function guardTrip(why) {
-    S.disarmed = why; S.disarmAt = nowMs();
-    if (!CFG.autoDisarm) return;
-    CFG.aim = false;              // stop rewriting for good
-    CFG.aimKeyMode = 'fire';      // and never fall back to an always-on variant
-    save();
-    S.err = 'GUARD ' + why + ' -> aim off';
-  }
-  // panic: triple-tap the D chip (or call DURNITI.guardPanic()) and the trainer leaves no trace
-  function guardPanic(why) {
-    CFG.master = false; CFG.aim = false; CFG.esp = false; CFG.hud = false; save();
-    S.guardLog.push((why || 'manual') + '@' + Math.round(nowMs()));
-    cleanRoom();
-  }
-  function cleanRoom() {
-    try {
-      if (cv && cv.parentNode) cv.parentNode.removeChild(cv);
-      if (hudEl && hudEl.parentNode) hudEl.parentNode.removeChild(hudEl);
-      if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
-      if (shadowHost && shadowHost.parentNode) shadowHost.parentNode.removeChild(shadowHost);
-      cv = null; cx = null; hudEl = null; panel = null;
-      S.bones.clear(); S.cleaned = true;
-    } catch (e) {}
-  }
-  // tell-tale masking: a patched function that stringifies like the native it replaced
-  const mask = (fn, name) => {
-    if (!CFG.mask || !fn) return fn;
-    try { fn.toString = () => 'function ' + name + '() { [native code] }'; } catch (e) {}
-    return fn;
-  };
-
-  function guardTick() {
-    // panel auto-hide: nothing on screen unless it is being used
-    if (CFG.panelAutoHide > 0 && panel && panel.style.display !== 'none' && nowMs() - S.lastTouch > CFG.panelAutoHide) panel.style.display = 'none';
-    if (!S.disarmed || !CFG.autoDisarm) return;
-    const dt = nowMs() - S.disarmAt;
-    if (dt > 6000 && CFG.esp) { CFG.esp = false; save(); }
-    if (dt > 20000 && CFG.master) { CFG.master = false; save(); }
-  }
-  function espVisible() {
-    const f = Number(CFG.espFlicker) || 0;
-    if (f <= 0) return true;
-    return (nowMs() % (f * 2)) < f;          // half the time there is nothing to capture
-  }
-
-  // ---------------------------------------------------------------- socket tap
-  const tapped = new WeakSet();
-  const nativeSend = WebSocket.prototype.send;
-  S.patchedNatives = 1;   // WebSocket.prototype.send, and nothing else dguard watches
-  Object.defineProperty(WebSocket.prototype, 'send', {
-    configurable: true, writable: true, enumerable: false,
-    value: function (data) {
-      try {
-        if (!tapped.has(this)) {
-          tapped.add(this);
-          this.addEventListener('message', ev => { try { onInbound(ev.data); } catch (e) {} });
-        }
-        if (CFG.master && typeof data === 'string' && data.charCodeAt(0) === 52) data = onOutbound(data);
-      } catch (e) { S.err = String(e && e.message || e); }
-      return nativeSend.call(this, data);
-    }
-  });
-  mask(WebSocket.prototype.send, 'send');
-
-  // ---------------------------------------------------------------- three.js camera
-  // Installed late on purpose: at document-start the resource timeline is empty.
+  // ============================================================ renderer seam (three.js)
   (function hookThree() {
-    if (!CFG.camHook) return;
     let done = false;
     const findUrl = () => {
-      try {
-        for (const e of performance.getEntriesByType('resource')) {
-          if (/\/three-[A-Za-z0-9_-]+\.js(\?|$)/.test(e.name)) return e.name;
-        }
-      } catch (e) {}
+      try { for (const e of performance.getEntriesByType('resource')) if (/\/three-[A-Za-z0-9_-]+\.js(\?|$)/.test(e.name)) return e.name; } catch (e) {}
       return '';
     };
     const install = url => {
       if (done || !url) return;
       done = true;
       import(url).then(T => {
-        // three ships minified export aliases here (the chunk exports `xy`, `d2`, ... not `PerspectiveCamera`),
-        // so find Object3D by its own prototype method instead of by name.
-        // several exported classes own an updateMatrixWorld; wrap every one of them.
         const bases = [];
-        for (const v of Object.values(T)) {
-          if (typeof v === 'function' && v.prototype && Object.prototype.hasOwnProperty.call(v.prototype, 'updateMatrixWorld')) bases.push(v);
-        }
-        if (!bases.length) throw new Error('no Object3D');
-        S.hookLog.push('bases=' + bases.length + ' keys=' + Object.keys(T).length);
-        for (const base of bases) wrap(base);
-      }).catch(e => { done = false; S.camPath = 'fail:' + e.message; });
+        for (const v of Object.values(T)) if (typeof v === 'function' && v.prototype && Object.prototype.hasOwnProperty.call(v.prototype, 'updateMatrixWorld')) bases.push(v);
+        if (!bases.length) throw new Error('no Object3D export');
+        R.hookLog.push('bases=' + bases.length + ' keys=' + Object.keys(T).length);
+        for (const b of bases) wrap(b);
+      }).catch(e => { done = false; R.path = 'fail:' + e.message; });
     };
     const wrap = base => {
-        const orig = base.prototype.updateMatrixWorld;
-        if (typeof orig !== 'function' || orig.__durniti) return;
-        const wrapped = function (force) {
-          const r = orig.call(this, force);
-          // bone capture: the game renders every rig each frame, so its skeleton is free data.
-          // Mixamo names are mixamorigHead (jaw) and mixamorigHeadTop (crown); the skull centre is
-          // between them, and that is the point tryFire's raycast has to hit for a headshot.
-          if (CFG.boneAim) {
-            const nm = this.name;
-            if (nm) {
-              let bk = S.boneKindCache.get(this);
-              if (bk === undefined) {
-                bk = 0;
-                if (nm.length < 34) bk = BONE_KIND(nm);
-                S.boneKindCache.set(this, bk);
-              }
-              if (bk) {
-                const mm = this.matrixWorld.elements;
-                S.bones.set(this.uuid, { k: bk, x: mm[12], y: mm[13], z: mm[14], at: nowMs() });
-                if (S.bones.size > 80) for (const [kk, vv] of S.bones) if (nowMs() - vv.at > 500) S.bones.delete(kk);
-              }
+      const orig = base.prototype.updateMatrixWorld;
+      if (typeof orig !== 'function' || orig.__durniti) return;
+      const wrapped = function (force) {
+        const r = orig.call(this, force);
+        try {
+          if (this.isPerspectiveCamera) {
+            R.camCalls++;
+            const m = this.matrixWorld.elements;
+            const cand = { px: m[12], py: m[13], pz: m[14], rx: m[0], ry: m[1], rz: m[2], ux: m[4], uy: m[5], uz: m[6], fx: -m[8], fy: -m[9], fz: -m[10], fov: this.fov, aspect: this.aspect, zoom: this.zoom || 1 };
+            const t = nowMs();
+            R.cams.set(this, { c: cand, at: t });
+            if (R.cams.size > 6) { let old = null, ot = Infinity; for (const [k, v] of R.cams) if (v.at < ot) { ot = v.at; old = k; } if (old) R.cams.delete(old); }
+            R.cam = cand; R.camAt = t; R.path = 'three'; S.camReady = true;
+          } else if (this.name) {
+            let k = R.boneKind.get(this);
+            if (k === undefined) { k = boneKind(this.name); R.boneKind.set(this, k); }
+            if (k) {
+              const m = this.matrixWorld.elements;
+              R.bones.set(this.uuid, { k, x: m[12], y: m[13], z: m[14], at: nowMs() });
+              if (R.bones.size > 200) for (const [kk, vv] of R.bones) if (nowMs() - vv.at > 500) R.bones.delete(kk);
             }
           }
-          if (this.isPerspectiveCamera) {
-            S.camCalls++;
-            try {
-              const m = this.matrixWorld.elements;
-              const cand = {
-                px: m[12], py: m[13], pz: m[14],
-                rx: m[0], ry: m[1], rz: m[2],
-                ux: m[4], uy: m[5], uz: m[6],
-                fx: -m[8], fy: -m[9], fz: -m[10],
-                fov: this.fov, aspect: this.aspect, zoom: this.zoom || 1
-              };
-              let score = 0;
-              if (S.me) {
-                const d = Math.hypot(cand.px - S.me.x, cand.pz - S.me.z);
-                const dy = Math.abs(cand.py - (S.me.y + eyeH(S.me.flags)));
-                score = (d < 1.5 && dy < 1.0) ? 100 - d * 20 : 0;
-              } else {
-                score = Math.abs((cand.aspect || 1) - (window.innerWidth / window.innerHeight)) < 0.02 ? 50 : 1;
-              }
-              const now2 = nowMs();
-              S.camMap.set(this, { c: cand, at: now2 });
-              if (S.camMap.size > 6) { let oldest = null, ot = Infinity; for (const [k, v] of S.camMap) if (v.at < ot) { ot = v.at; oldest = k; } if (oldest) S.camMap.delete(oldest); }
-              if (score >= S.camScore) { S.cam = cand; S.camAt = now2; S.camScore = score; S.camPath = 'three'; }
-            } catch (e) {}
-          }
-          return r;
-        };
-        wrapped.__durniti = true;
-        mask(wrapped, 'updateMatrixWorld');
-        base.prototype.updateMatrixWorld = wrapped;
-        S.hookLog.push('patched ' + (base.name || '?'));
+        } catch (e) {}
+        return r;
+      };
+      wrapped.__durniti = true;
+      wrapped.toString = () => 'function updateMatrixWorld() { [native code] }';
+      base.prototype.updateMatrixWorld = wrapped;
+      R.hookLog.push('patched ' + (base.name || '?'));
     };
-    const u0 = findUrl();
-    if (u0) return install(u0);
-    try {
-      const po = new PerformanceObserver(list => {
-        for (const e of list.getEntries()) {
-          if (/\/three-[A-Za-z0-9_-]+\.js(\?|$)/.test(e.name)) { po.disconnect(); install(e.name); return; }
-        }
-      });
-      po.observe({ type: 'resource', buffered: true });
-    } catch (e) {}
-    let n = 0;
-    const iv = setInterval(() => {
-      const u = findUrl();
-      if (u) { clearInterval(iv); install(u); }
-      else if (++n > 200) clearInterval(iv);
-    }, 200);
+    const boneKind = nm => {
+      if (nm.length > 34) return 0;
+      if (/head\s*(top|end)|headtop/i.test(nm)) return 2;
+      if (/head/i.test(nm)) return 1;
+      if (/neck/i.test(nm)) return 3;
+      if (/spine\s*2|spine1|chest/i.test(nm)) return 4;
+      if (/hips|pelvis/i.test(nm)) return 5;
+      if (/left.*(hand|wrist)/i.test(nm)) return 6;
+      if (/right.*(hand|wrist)/i.test(nm)) return 7;
+      if (/left.*(foot|toe|ankle)/i.test(nm)) return 8;
+      if (/right.*(foot|toe|ankle)/i.test(nm)) return 9;
+      return 0;
+    };
+    const start = () => install(findUrl());
+    start();
+    const iv = setInterval(() => { if (done) { clearInterval(iv); return; } start(); }, 800);
+    try { new PerformanceObserver(() => start()).observe({ entryTypes: ['resource'] }); } catch (e) {}
   })();
 
-  // ---------------------------------------------------------------- overlay
-  let cv = null, cx = null, panel = null, hudEl = null, shadowHost = null;
-  const COL = { enemy: '#ff5566', mate: '#4bd2ff', bot: '#c08bff', head: '#ffe066', text: '#e8f0f2', back: 'rgba(8,16,14,.86)' };
-
-  // closed shadow root: page scripts (and an anticheat walking the DOM) cannot query our controls
-  function secureHost(parent) {
-    try {
-      if (!parent || !parent.appendChild || !document.createElement) return parent;
-      const h = document.createElement('div');
-      if (!h.attachShadow) return parent;
-      const r = h.attachShadow({ mode: 'closed' });
-      parent.appendChild(h);
-      shadowHost = h;
-      return r;
-    } catch (e) { return parent; }
-  }
-
-  function mount() {
-    if (cv) return;
-    const host = document.getElementById('root') || document.body;  // inside #root => filtered out of /api/proof
-    cv = document.createElement('canvas');
-    cv.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;pointer-events:none;z-index:2147483000;';
-    host.appendChild(cv);
-    cx = cv.getContext('2d');
-    const ui = secureHost(host);
-    panel = buildPanel();
-    const touch = ('ontouchstart' in window) || (navigator.maxTouchPoints || 0) > 0;
-    if (touch) panel.style.display = 'block';
-    S.lastTouch = nowMs();
-    const chip = document.createElement('div');
-    chip.textContent = 'D';
-    chip.style.cssText = 'position:fixed;left:10px;bottom:84px;width:34px;height:34px;border-radius:50%;z-index:2147483003;' +
-      'background:rgba(8,16,14,.86);border:1px solid rgba(126,240,192,.45);color:#7ef0c0;font:700 14px/34px ui-monospace,monospace;' +
-      'text-align:center;user-select:none;touch-action:none;cursor:pointer;';
-    chip.addEventListener('pointerdown', e => {
-      e.stopPropagation();
-      S.lastTouch = nowMs();
-      const t = nowMs();
-      S.taps = S.taps.filter(x => t - x < 1400); S.taps.push(t);
-      if (S.taps.length >= 3) { S.taps = []; guardPanic('triple tap'); return; }
-      panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
-    });
-    ui.appendChild(chip);
-    hudEl = document.createElement('div');
-    hudEl.style.cssText = 'position:fixed;left:56px;bottom:12px;z-index:2147483001;pointer-events:none;font:600 11px/1.35 ui-monospace,monospace;color:#7ef0c0;text-shadow:0 1px 2px #000;white-space:pre;';
-    ui.appendChild(hudEl);
-    ui.appendChild(panel);
-    resize();
-    window.addEventListener('resize', resize);
-    requestAnimationFrame(loop);
-  }
-  function resize() {
-    if (!cv) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    cv.width = Math.floor(window.innerWidth * dpr);
-    cv.height = Math.floor(window.innerHeight * dpr);
-    if (cx) cx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  }
-
-  // ---------------------------------------------------------------- projection
+  // ============================================================ projection
   function viewBasis() {
     const t = nowMs();
-    const c = S.cam;
-    if (c && t - S.camAt < 300) {
-      return {
-        px: c.px, py: c.py, pz: c.pz,
-        r: [c.rx, c.ry, c.rz], u: [c.ux, c.uy, c.uz], f: [c.fx, c.fy, c.fz],
-        tanV: Math.tan(c.fov * D2R / 2) / (c.zoom || 1),
-        aspect: c.aspect || window.innerWidth / window.innerHeight,
-        exact: true
-      };
+    let c = null;
+    if (R.cam && t - R.camAt < 400) c = R.cam;
+    else { let best = null, bt = -1; for (const v of R.cams.values()) if (v.at > bt) { bt = v.at; best = v; } if (best && t - bt < 2000) c = best.c; }
+    if (c) {
+      const tanV = Math.tan((c.fov || 75) * D2R / 2) / (c.zoom || 1);
+      return { exact: true, pos: [c.px, c.py, c.pz], right: [c.rx, c.ry, c.rz], up: [c.ux, c.uy, c.uz], fwd: [c.fx, c.fy, c.fz], tanV, aspect: c.aspect || (innerWidth / innerHeight), w: innerWidth, h: innerHeight };
     }
-    const eye = eyePos(), a = clientAim();
-    if (!eye || !a) return null;
-    const f = fwdOf(a.yaw, a.pitch);
-    const r = [Math.cos(a.yaw), 0, -Math.sin(a.yaw)];
-    const u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
-    return { px: eye[0], py: eye[1], pz: eye[2], r, u, f, tanV: Math.tan(60 * D2R / 2), aspect: window.innerWidth / window.innerHeight, exact: false };
+    // no camera yet: 60 deg guess around the snapshot's own eye position
+    const me = W.you >= 0 ? W.rows.get(W.you) : null;
+    const yaw = me ? me.yaw : 0, pitch = me ? me.pitch : 0;
+    const cy = Math.cos(pitch);
+    return { exact: false, pos: [me ? me.x : 0, me ? me.y + 1.55 : 1.55, me ? me.z : 0], right: [Math.cos(yaw), 0, -Math.sin(yaw)], up: [0, 1, 0], fwd: [-Math.sin(yaw) * cy, Math.sin(pitch), -Math.cos(yaw) * cy], tanV: Math.tan(30 * D2R), aspect: innerWidth / innerHeight, w: innerWidth, h: innerHeight };
   }
   function projectWith(vb, wx, wy, wz) {
-    if (!vb) return null;
-    const dx = wx - vb.px, dy = wy - vb.py, dz = wz - vb.pz;
-    const vz = dx * vb.f[0] + dy * vb.f[1] + dz * vb.f[2];
-    if (vz < 0.2) return null;
-    const vx = dx * vb.r[0] + dy * vb.r[1] + dz * vb.r[2];
-    const vy = dx * vb.u[0] + dy * vb.u[1] + dz * vb.u[2];
-    return {
-      x: (vx / (vz * vb.tanV * vb.aspect) * 0.5 + 0.5) * window.innerWidth,
-      y: (0.5 - vy / (vz * vb.tanV) * 0.5) * window.innerHeight,
-      d: vz
-    };
+    const dx = wx - vb.pos[0], dy = wy - vb.pos[1], dz = wz - vb.pos[2];
+    const z = dx * vb.fwd[0] + dy * vb.fwd[1] + dz * vb.fwd[2];
+    if (!(z > 0.15)) return null;
+    const x = dx * vb.right[0] + dy * vb.right[1] + dz * vb.right[2];
+    const y = dx * vb.up[0] + dy * vb.up[1] + dz * vb.up[2];
+    const tanV = vb.tanV;
+    return { x: vb.w / 2 + (x / (z * tanV * vb.aspect)) * (vb.w / 2), y: vb.h / 2 - (y / (z * tanV)) * (vb.h / 2), d: Math.hypot(dx, dy, dz) };
   }
-  function project(wx, wy, wz) { return projectWith(viewBasis(), wx, wy, wz); }
+  const project = (p, vb) => projectWith(vb || viewBasis(), p.x, p.y, p.z);
 
-  function boxOf(vb, p) {
-    const feet = projectWith(vb, p.x, p.y, p.z);
-    const head = projectWith(vb, p.x, p.y + ((p.flags & FLAG.CROUCH) ? 1.15 : 1.70), p.z);
-    if (!feet || !head) return null;
-    // half-width in pixels from the capsule radius, so the box hugs the body at any range
-    const sx = projectWith(vb, p.x + vb.r[0] * (BODY_W / 2), p.y + 0.9, p.z + vb.r[2] * (BODY_W / 2));
-    const w = sx ? Math.max(7, Math.abs(sx.x - feet.x) * 2) : Math.max(7, Math.abs(head.y - feet.y) * 0.42);
-    return { x: feet.x - w / 2, y: Math.min(feet.y, head.y), w, h: Math.abs(feet.y - head.y), d: feet.d };
+  function eyePos() {
+    const me = W.you >= 0 ? W.rows.get(W.you) : null;
+    const p = me ? [me.x, me.y + ((me.flags & FLAG.CROUCH) ? 1.00 : 1.55), me.z] : viewBasis().pos;
+    S.eye = p;
+    return p;
   }
 
-  function loop() {
-    requestAnimationFrame(loop);
-    guardTick();
-    if (!cv) return;
-    cx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-    const vb = viewBasis();
-    if (CFG.master && CFG.esp && vb && espVisible()) {
-      cx.lineWidth = 1.5;
-      for (const p of S.players.values()) {
-        if (p.flags & FLAG.DEAD) continue;
-        const mate = (S.myTeam >= 0 && p.team === S.myTeam);
-        if (mate && !CFG.espMates) continue;          // teammates are off the overlay by default
-        drawEntity(vb, p, mate ? COL.mate : COL.enemy);
+  // ============================================================ skeleton + targets
+  function rigFor(row) {
+    if (!R.bones.size) return null;
+    const t = nowMs(), out = {};
+    for (const b of R.bones.values()) {
+      if (t - b.at > 320) continue;
+      if (Math.hypot(b.x - row.x, b.z - row.z) > 1.5) continue;
+      if (Math.abs(b.y - row.y) > 2.6) continue;
+      const cur = out[b.k];
+      if (!cur || Math.abs(b.y - row.y) < Math.abs(cur.y - row.y)) out[b.k] = b;
+    }
+    return out[1] ? out : null;
+  }
+
+  // the exact point a shot should land on
+  function aimPoint(row, rigIn) {
+    const rig = rigIn || rigFor(row);
+    const hh = clamp(S.settings.headHeight, 0, 1);
+    if (rig && rig[1]) {
+      const jaw = rig[1], crown = rig[2];
+      if (crown && crown.y > jaw.y + 0.02) return { x: jaw.x + (crown.x - jaw.x) * hh, y: jaw.y + (crown.y - jaw.y) * hh, z: jaw.z + (crown.z - jaw.z) * hh, bone: true };
+      return { x: jaw.x, y: jaw.y + SKULL * hh, z: jaw.z, bone: true };
+    }
+    const jawY = row.y + ((row.flags & FLAG.CROUCH) ? JAW_CROUCH : JAW_STAND);
+    return { x: row.x, y: jawY + SKULL * hh, z: row.z, bone: false };
+  }
+
+  // Which side is this row on? The explicit team field wins; a faction index is used only when the
+  // lobby really is split by it, so a shared or blank field can never hide the whole server.
+  function sideOf(row) {
+    if (!row) return '';
+    if (row.team >= 0) return 't' + row.team;
+    if (row.fac >= 0 && (W.facSplit || 0) > 1) return 'f' + row.fac;
+    return '';
+  }
+  function mySide() {
+    if (W.you >= 0) { const k = sideOf(W.rows.get(W.you)); if (k) return k; }
+    if (W.team >= 0) return 't' + W.team;
+    if (W.room && typeof W.room.tm === 'number' && W.room.tm >= 0) return 't' + W.room.tm;
+    return '';
+  }
+  W.mates = W.mates || new Set();
+
+  function enemies() {
+    const out = [];
+    const my = mySide();
+    // remember every pid ever seen on our side: a mate whose team field drops out stays hidden
+    if (my) for (const r of W.rows.values()) if (sideOf(r) === my) W.mates.add(r.pid);
+    // a side field that never once splits the lobby carries no side at all (FFA) - filtering then
+    // would hide every target. Once the match has shown two sides, filtering stays on for the match,
+    // so a snapshot that happens to hold only mates never leaks them back into the target list.
+    for (const r of W.rows.values()) { const k = sideOf(r); if (k) W.sideHist.add(k); }
+    const sawSides = W.sideHist.size;
+    const filter = !!my && sawSides >= 2;
+    S.teamGuess = !filter;
+    for (const row of W.rows.values()) {
+      if (row.pid === W.you) continue;
+      if (row.flags & FLAG.DEAD) continue;
+      if (Math.hypot(row.x - S.eye[0], row.z - S.eye[2]) < 2.2) continue;   // never lock our own body
+      if (S.settings.teamCheck && filter) {
+        const side = sideOf(row);
+        if (side) {                                       // the wire states a side: it always wins
+          if (side === my) { W.mates.add(row.pid); continue; }
+          W.mates.delete(row.pid);
+        } else if (W.mates.has(row.pid)) continue;        // side went blank, memory keeps mates hidden
       }
-      if (CFG.espBots) for (const b of S.bots.values()) drawEntity(vb, b, COL.bot);
+      const rig = rigFor(row);
+      const ap = aimPoint(row, rig);
+      const obj = {
+        pid: row.pid, team: row.team, hp: row.hp,
+        name: W.names.get(row.pid) || '#' + row.pid,
+        x: row.x, y: row.y, z: row.z,
+        hx: ap.x, hy: ap.y, hz: ap.z, bone: ap.bone, vx: row.vx || 0, vz: row.vz || 0,
+        cx: ap.x, cy: row.y + ((row.flags & FLAG.CROUCH) ? 1.30 : 1.85), cz: ap.z,
+        rig
+      };
+      out.push(obj);
     }
-    if (CFG.master && CFG.aim) drawFov(vb);
-    if (CFG.master && CFG.esp && espVisible()) drawRadar();
-    if (hudEl) hudEl.textContent = CFG.hud ? hud(vb) : '';
+    return out;
   }
 
-  function drawEntity(vb, p, col) {
-    const b = boxOf(vb, p);
-    if (!b) return;
-    if (b.d > CFG.maxDist) return;
-    cx.globalAlpha = CFG.espAlpha;
-    cx.strokeStyle = col; cx.fillStyle = col;
-    if (CFG.box) {
-      cx.strokeRect(b.x, b.y, b.w, b.h);
-      cx.globalAlpha = CFG.espAlpha * 0.10;
-      cx.fillRect(b.x, b.y, b.w, b.h);
-      cx.globalAlpha = CFG.espAlpha;
+  // ============================================================ aim
+  // The cone is measured in DEGREES between the player's own aim and the target, taken straight from
+  // the wire. It cannot go blind when the three.js hook or the projection is off - which is exactly
+  // how an aimbot ends up "not locking" on a device where the camera hook never installed.
+  function aimFor(baseYaw, basePitch, idx, hard) {
+    if (!S.settings.aim || S.guard) { S.reason = S.guard ? 'guard' : 'aim off'; return null; }
+    const eye = eyePos();
+    const list = enemies();
+    S.stats.enemies = list.length;
+    if (!list.length) { S.reason = 'no targets'; return null; }
+    let best = null, bestScore = Infinity, seen = 0;
+    const lead = S.settings.lead ? 0.085 : 0;
+    for (const e of list) {
+      const tx = e.hx + e.vx * lead, tz = e.hz + e.vz * lead;
+      const dx = tx - eye[0], dy = e.hy - eye[1], dz = tz - eye[2];
+      const d = Math.hypot(dx, dy, dz);
+      if (!(d > 0.6) || d > S.settings.fireRange) continue;
+      const wantYaw = Math.atan2(-dx, -dz), wantPitch = Math.atan2(dy, Math.hypot(dx, dz));
+      const off = angBetween(baseYaw, basePitch, wantYaw, wantPitch) * R2D;
+      seen++;
+      if (off > S.settings.aimFov) continue;
+      const score = off + d * 0.15;
+      if (score < bestScore) { bestScore = score; best = { e, d, off, tx, tz }; }
     }
-    if (CFG.skeleton) {
-      const rig = rigOf(p);
-      if (rig) drawSkeleton(vb, p, col, rig);
+    if (!best) { S.reason = seen ? 'out of fov (' + S.settings.aimFov + '°)' : 'out of range'; return null; }
+    S.reason = 'locked';
+    const dx = best.tx - eye[0], dy = best.e.hy - eye[1], dz = best.tz - eye[2];
+    const wantYaw = Math.atan2(-dx, -dz), wantPitch = Math.atan2(dy, Math.hypot(dx, dz));
+    // the aimlock lives inside the aimbot: it follows while idle and snaps the moment you fire
+    const k = hard ? 1 : clamp(S.settings.aimSmooth, 0.05, 1);
+    const yaw = baseYaw + wrapPi(wantYaw - baseYaw) * k;
+    const pitch = clamp(basePitch + (wantPitch - basePitch) * k, -1.54, 1.54);
+    return { yaw, pitch, eye, pid: best.e.pid, head: S.settings.aimHead && best.e.bone, dist: best.d, off: best.off };
+  }
+
+  // ============================================================ controller path
+  // The packet rewrite is only half the story: the game rebuilds the input it sends from its own
+  // aim state every tick, and a local/offline sim never sends an `in` packet at all. Finding that
+  // state and writing the aim into it is what makes the lock actually bite on every build.
+  // The search walks React fibers (plain property reads) - nothing on the guard's watchlist.
+  let ctl = null, ctlAt = 0, ctlTries = 0;
+  function looksLikeCtl(o) {
+    if (!o || typeof o !== 'object') return false;
+    try {
+      if (typeof o.yaw !== 'number' || typeof o.pitch !== 'number') return false;
+      return !!(o.camera || o.remotes || typeof o.tryFire === 'function' || typeof o.aims === 'function');
+    } catch (e) { return false; }
+  }
+  function findCtl() {
+    if (ctl || nowMs() - ctlAt < 2000 || ctlTries > 40) return ctl;
+    ctlAt = nowMs(); ctlTries++;
+    try {
+      const roots = [];
+      const el = document.getElementById('root') || document.body;
+      if (el) roots.push(el);
+      for (const r of roots) {
+        const keys = Object.keys(r).filter(k => k.indexOf('__reactContainer$') === 0 || k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
+        const stack = keys.map(k => r[k]);
+        let n = 0;
+        while (stack.length && n++ < 6000) {
+          const f = stack.pop();
+          if (!f || typeof f !== 'object') continue;
+          const props = f.memoizedProps || f.pendingProps;
+          if (props && typeof props === 'object') {
+            for (const k in props) {
+              const v = props[k];
+              if (looksLikeCtl(v)) { ctl = v; break; }
+              if (v && typeof v === 'object' && looksLikeCtl(v.current)) { ctl = v.current; break; }
+            }
+          }
+          if (ctl) break;
+          if (f.child) stack.push(f.child);
+          if (f.sibling) stack.push(f.sibling);
+          if (f.alternate) stack.push(f.alternate);
+        }
+        if (ctl) break;
+      }
+    } catch (e) {}
+    if (ctl) S.source = 'ctl';
+    return ctl;
+  }
+  function keepAlive(t) {
+    if (!S.settings.aim || S.guard || !sock || sock.readyState !== 1) return;
+    if (t - (S.injectAt || 0) < 120) return;
+    let p = null, seq = 0;
+    if (S.lastIn && t - S.lastIn.at >= 700) {          // the game's own frame went quiet: repeat it
+      p = S.lastIn.p.slice();
+      seq = Math.max(S.seqOut || 0, p[0] | 0) + 1;
+    } else if (!S.lastIn && W.snapN > 0 && S.firstSnapAt && t - S.firstSnapAt > 4000) {
+      p = [0, 0, 0, 0, 0, 0];                          // never seen any input: build the first one
+      seq = (S.seqOut || 0) + 1;
+    } else return;
+    const aim = aimFor(+p[3] || 0, +p[4] || 0, S.shotIdx, true);
+    if (!aim) return;
+    p[0] = seq; p[1] = 0; p[2] = 0;                    // never invent movement
+    p[3] = r4(aim.yaw); p[4] = r4(aim.pitch);
+    S.injectAt = t;
+    S.seqOut = seq;
+    S.stats.inject = (S.stats.inject || 0) + 1;
+    const f = '42' + JSON.stringify(['in', p]);
+    try { nativeSend.call(sock, f); } catch (e) { try { sock.send(f); } catch (e2) {} }
+  }
+
+  function applyCtlAim(t) {
+    if (!S.settings.aim || S.guard) return;
+    const c = findCtl();
+    if (!c) return;
+    const yaw = Number(c.yaw), pitch = Number(c.pitch);
+    if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return;
+    if (c.dead || c.spec) return;
+    const firing = t - S.lastShotAt < Math.max(160, S.settings.fireHold);
+    const a = aimFor(yaw, pitch, S.shotIdx, firing);
+    if (!a) return;
+    c.yaw = a.yaw;
+    c.pitch = clamp(a.pitch, -1.54, 1.54);
+    if (typeof c.lookYaw === 'number') c.lookYaw = c.yaw;
+    if (typeof c.lookPitch === 'number') c.lookPitch = c.pitch;
+    S.stats.ctlAim = (S.stats.ctlAim || 0) + 1;
+    S.viaCtl = true;
+  }
+
+  // ============================================================ overlay
+  const COL = { enemy: '#ff4d5e', mate: '#39d98a', bot: '#c08bff', head: '#ffd23f', text: '#d8fff0' };
+  let canvas = null, octx = null, sceneW = innerWidth, sceneH = innerHeight, loopStarted = false;
+
+  function mountOverlay() {
+    if (canvas && canvas.isConnected) return;
+    const host = document.getElementById('root') || document.body || document.documentElement;
+    if (!host) return;
+    canvas = document.createElement('canvas');
+    canvas.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;pointer-events:none;z-index:2147483000;';
+    canvas.width = Math.max(1, Math.floor(innerWidth * (devicePixelRatio || 1)));
+    canvas.height = Math.max(1, Math.floor(innerHeight * (devicePixelRatio || 1)));
+    host.appendChild(canvas);
+    octx = canvas.getContext('2d');
+    if (octx) octx.scale(devicePixelRatio || 1, devicePixelRatio || 1);
+    sceneW = innerWidth; sceneH = innerHeight;
+    S.overlayOn = !!octx;
+  }
+  addEventListener('resize', () => {
+    sceneW = innerWidth; sceneH = innerHeight;
+    if (canvas) { canvas.width = Math.max(1, Math.floor(innerWidth * (devicePixelRatio || 1))); canvas.height = Math.max(1, Math.floor(innerHeight * (devicePixelRatio || 1))); if (octx) { octx.setTransform(1, 0, 0, 1, 0, 0); octx.scale(devicePixelRatio || 1, devicePixelRatio || 1); } }
+  }, { passive: true });
+
+  function drawPhase() {
+    S.stats.frames++;
+    mountOverlay();
+    if (document.fullscreenElement && canvas && canvas.parentNode !== document.fullscreenElement) {
+      try { document.fullscreenElement.appendChild(canvas); } catch (e) {}
     }
-    if (CFG.head) {
-      const hd = projectWith(vb, p.x, p.y + headH(p.flags), p.z);
-      if (hd) { cx.fillStyle = COL.head; cx.beginPath(); cx.arc(hd.x, hd.y, 2.6, 0, 7); cx.fill(); cx.fillStyle = col; }
+    if (!octx) return;
+    octx.clearRect(0, 0, sceneW, sceneH);
+    if (!S.settings.esp || S.guard) return;
+    const vb = viewBasis();
+    const list = enemies();
+    S.stats.enemies = list.length;
+    S.stats.draws++;
+    for (const e of list) drawEsp(vb, e, COL.enemy);
+    if (S.settings.esp && S.settings.radar) radar(list);
+  }
+
+  function drawEsp(vb, e, col) {
+    const feet = projectWith(vb, e.x, e.y, e.z);
+    const crown = projectWith(vb, e.cx, e.cy, e.cz);
+    if (!feet) return;
+    if (feet.d > 400) return;
+    const h = crown ? Math.max(10, Math.abs(feet.y - crown.y)) : Math.max(10, (1.85 * (sceneH / 2) / Math.tan(35 * D2R)) / Math.max(1, feet.d));
+    const w = Math.max(7, h * 0.4);
+    const x = (crown ? crown.x : feet.x) - w / 2, y = Math.min(feet.y, crown ? crown.y : feet.y);
+    octx.lineWidth = 1.4; octx.strokeStyle = col;
+    if (S.settings.box) octx.strokeRect(x, y, w, h);
+    if (S.settings.skeleton && e.rig) drawRig(vb, e.rig, col);
+    if (S.settings.health && Number.isFinite(e.hp)) {
+      const f = clamp(e.hp / 100, 0, 1);
+      octx.fillStyle = 'rgba(0,0,0,.6)'; octx.fillRect(x - 4, y, 3, h);
+      octx.fillStyle = f > 0.55 ? '#39d98a' : f > 0.28 ? '#ffd23f' : '#ff4d5e';
+      octx.fillRect(x - 4, y + h * (1 - f), 3, h * f);
     }
-    if (CFG.health && typeof p.hp === 'number' && !p.bot) {
-      const h = clamp(p.hp, 0, 100) / 100;
-      cx.fillStyle = 'rgba(0,0,0,.55)'; cx.fillRect(b.x - 5, b.y, 3, b.h);
-      cx.fillStyle = h > 0.55 ? '#6ee87a' : h > 0.28 ? '#ffd24a' : '#ff4d5e';
-      cx.fillRect(b.x - 5, b.y + b.h * (1 - h), 3, b.h * h);
-      cx.fillStyle = col;
+    if (S.settings.name || S.settings.dist) {
+      const label = [S.settings.name ? e.name : '', S.settings.dist ? Math.round(feet.d) + 'm' : ''].filter(Boolean).join('  ');
+      octx.font = '600 11px ui-monospace,monospace'; octx.textAlign = 'center';
+      octx.lineWidth = 3; octx.strokeStyle = 'rgba(0,0,0,.85)';
+      octx.strokeText(label, x + w / 2, y - 5);
+      octx.lineWidth = 1.3; octx.fillStyle = col;
+      octx.fillText(label, x + w / 2, y - 5);
     }
-    if (CFG.name || CFG.dist) {
-      const label = [CFG.name ? (p.bot ? 'BOT' : (S.names.get(p.pid) || '#' + p.pid)) : '',
-        CFG.hpNum && typeof p.hp === 'number' && !p.bot ? Math.round(clamp(p.hp, 0, 100)) + 'hp' : '',
-        CFG.dist ? Math.round(b.d) + 'm' : ''].filter(Boolean).join('  ');
-      cx.font = '600 11px ui-monospace,monospace'; cx.textAlign = 'center';
-      cx.lineWidth = 3; cx.strokeStyle = 'rgba(0,0,0,.8)';
-      cx.strokeText(label, b.x + b.w / 2, b.y - 4);
-      cx.lineWidth = 1.5; cx.fillStyle = col;
-      cx.fillText(label, b.x + b.w / 2, b.y - 4);
-    }
-    if (CFG.line) {
-      cx.globalAlpha = 0.35;
-      cx.beginPath(); cx.moveTo(window.innerWidth / 2, window.innerHeight); cx.lineTo(b.x + b.w / 2, b.y + b.h); cx.stroke();
-      cx.globalAlpha = CFG.espAlpha;
+    if (S.settings.tracers) {
+      octx.globalAlpha = 0.4; octx.beginPath(); octx.moveTo(sceneW / 2, sceneH); octx.lineTo(x + w / 2, y + h); octx.stroke(); octx.globalAlpha = 1;
     }
   }
 
-  // skeleton: lines between the captured bones of one player
-  function drawSkeleton(vb, p, col, rig) {
+  function drawRig(vb, rig, col) {
     const g = k => (rig[k] ? projectWith(vb, rig[k].x, rig[k].y, rig[k].z) : null);
     const H = g(1), C = g(2), N = g(3), S2 = g(4), P = g(5), LH = g(6), RH = g(7), LF = g(8), RF = g(9);
     const chain = [C, H, N, S2, P].filter(Boolean);
-    cx.strokeStyle = col; cx.lineWidth = 1.2;
-    cx.beginPath();
-    for (let i = 1; i < chain.length; i++) { cx.moveTo(chain[i - 1].x, chain[i - 1].y); cx.lineTo(chain[i].x, chain[i].y); }
-    const hip = P || S2 || N;
-    if (hip && LF) { cx.moveTo(hip.x, hip.y); cx.lineTo(LF.x, LF.y); }
-    if (hip && RF) { cx.moveTo(hip.x, hip.y); cx.lineTo(RF.x, RF.y); }
-    const sh = S2 || N;
-    if (sh && LH) { cx.moveTo(sh.x, sh.y); cx.lineTo(LH.x, LH.y); }
-    if (sh && RH) { cx.moveTo(sh.x, sh.y); cx.lineTo(RH.x, RH.y); }
-    if (N && LH && RH) { cx.moveTo(LH.x, LH.y); cx.lineTo(RH.x, RH.y); }
-    cx.stroke();
+    octx.strokeStyle = col; octx.lineWidth = 1.1; octx.beginPath();
+    for (let i = 1; i < chain.length; i++) { octx.moveTo(chain[i - 1].x, chain[i - 1].y); octx.lineTo(chain[i].x, chain[i].y); }
+    const hip = P || S2 || N, sh = S2 || N;
+    if (hip && LF) { octx.moveTo(hip.x, hip.y); octx.lineTo(LF.x, LF.y); }
+    if (hip && RF) { octx.moveTo(hip.x, hip.y); octx.lineTo(RF.x, RF.y); }
+    if (sh && LH) { octx.moveTo(sh.x, sh.y); octx.lineTo(LH.x, LH.y); }
+    if (sh && RH) { octx.moveTo(sh.x, sh.y); octx.lineTo(RH.x, RH.y); }
+    octx.stroke();
   }
 
-  // radar: own yaw points up, 1 px ~ 1.25 m, 74 m range. Same data the ESP uses, no extra reads.
-  function drawRadar() {
-    if (!S.me || !CFG.radar) return;
-    const R = 62, cxr = 74, cyr = window.innerHeight - 84;
-    cx.save();
-    cx.globalAlpha = 0.9;
-    cx.beginPath(); cx.arc(cxr, cyr, R, 0, 7);
-    cx.fillStyle = 'rgba(6,14,12,.55)'; cx.fill();
-    cx.strokeStyle = 'rgba(126,240,192,.35)'; cx.lineWidth = 1; cx.stroke();
-    cx.beginPath(); cx.moveTo(cxr, cyr - R); cx.lineTo(cxr, cyr + R); cx.moveTo(cxr - R, cyr); cx.lineTo(cxr + R, cyr); cx.stroke();
-    const cy = Math.cos(S.me.yaw), sy = Math.sin(S.me.yaw);
-    const put = (p, col, r) => {
-      const dx = p.x - S.me.x, dz = p.z - S.me.z;
-      if (Math.hypot(dx, dz) > 74) return;
-      const ex = dx * cy - dz * sy, ez = dx * sy + dz * cy;   // rotate into view space
-      cx.beginPath(); cx.arc(cxr + ex * (R / 74), cyr - ez * (R / 74), r, 0, 7);
-      cx.fillStyle = col; cx.fill();
-    };
-    for (const p of S.players.values()) {
-      if (p.flags & FLAG.DEAD) continue;
-      const mate = S.myTeam >= 0 && p.team === S.myTeam;
-      if (mate && !CFG.espMates) continue;
-      put(p, mate ? COL.mate : COL.enemy, 2.6);
+  function radar(list) {
+    const me = W.you >= 0 ? W.rows.get(W.you) : null;
+    if (!me) return;
+    const Rr = 52, cx = 66, cy = sceneH - 76;
+    octx.save();
+    octx.beginPath(); octx.arc(cx, cy, Rr, 0, 7);
+    octx.fillStyle = 'rgba(5,16,11,.55)'; octx.fill();
+    octx.strokeStyle = 'rgba(57,217,138,.35)'; octx.lineWidth = 1; octx.stroke();
+    const cyw = Math.cos(me.yaw), syw = Math.sin(me.yaw);
+    for (const e of list) {
+      const dx = e.x - me.x, dz = e.z - me.z;
+      if (Math.hypot(dx, dz) > 70) continue;
+      const ex = dx * cyw - dz * syw, ez = dx * syw + dz * cyw;
+      octx.beginPath(); octx.arc(cx + ex * (Rr / 70), cy - ez * (Rr / 70), 2.4, 0, 7);
+      octx.fillStyle = COL.enemy; octx.fill();
     }
-    if (CFG.espBots) for (const b of S.bots.values()) put(b, COL.bot, 2);
-    cx.beginPath(); cx.arc(cxr, cyr, 2.4, 0, 7); cx.fillStyle = '#7ef0c0'; cx.fill();
-    cx.restore();
+    octx.beginPath(); octx.arc(cx, cy, 2.2, 0, 7); octx.fillStyle = '#39d98a'; octx.fill();
+    octx.restore();
   }
 
-  function drawFov(vb) {
-    if (!vb) return;
-    const W = window.innerWidth, H = window.innerHeight;
-    const r = Math.tan(CFG.aimFov * D2R) / (vb.tanV * vb.aspect) * W / 2;
-    cx.globalAlpha = 0.5; cx.strokeStyle = '#7ef0c0';
-    cx.beginPath(); cx.arc(W / 2, H / 2, clamp(r, 10, W), 0, 7); cx.stroke();
-    cx.globalAlpha = 1;
+  // ============================================================ frame loop
+  function loop() {
+    try { applyCtlAim(nowMs()); } catch (e) {}
+    try { keepAlive(nowMs()); } catch (e) {}
+    try { drawPhase(); } catch (e) {}
+    requestAnimationFrame(loop);
+  }
+  function start() {
+    if (loopStarted) return;
+    loopStarted = true;
+    mountOverlay();
+    requestAnimationFrame(loop);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+  start();
+
+  // ============================================================ guard
+  function guardTrip(ev, pl) {
+    const k = (pl && (pl.k || pl.reason)) || ev;
+    S.guard = String(k);
+    S.disarmedAt = nowMs();
+    S.settings.aim = false;          // stop rewriting immediately
+    setTimeout(() => { S.settings.esp = false; }, 6000);
+    setTimeout(() => { S.cleaned = true; if (canvas) { canvas.remove(); canvas = null; octx = null; } }, 20000);
   }
 
-  function selfTest() {
-    S.matesHidden = S.myTeam >= 0 && !CFG.espMates;
+  // ============================================================ telemetry bridge (panel contract)
+  function post() {
+    const st = S.stats;
+    try {
+      dispatchEvent(new CustomEvent('durniti-telemetry', { detail: {
+        snapReady: W.snapN > 0, camReady: R.path === 'three', snapCount: W.snapN, enemies: st.enemies,
+        source: S.guard ? 'GUARD ' + S.guard : (S.source || (W.snapN ? 'wire' : 'waiting')),
+        hp: st.hp, mhp: st.mhp, ammo: st.ammo, serverAmmo: st.serverAmmo,
+        hits: st.hits, heads: st.heads, shots: st.shots, overlayOn: !!canvas && canvas.isConnected,
+        draws: st.draws, frames: st.frames, team: W.team, firing: nowMs() - S.lastShotAt < 300,
+        locked: S.reason === 'locked' && S.settings.aim && !S.guard, snapHz: W.snapHz, bones: R.bones.size,
+        aimOn: !!S.settings.aim,
+        comp: st.comp, reason: S.guard ? 'guard' : (!S.settings.aim ? 'aim off' : (S.reason === 'aim off' ? 'standby' : S.reason)), fireSrc: S.fireSrc,
+        teamGuess: S.teamGuess, src: (st.inLock || st.locks || st.ctlAim) ? (ctl ? 'ctl' : 'wire') : (ctl ? 'ctl' : 'idle'),
+        you: W.you, rows: W.rows.size, side: mySide(), mates: W.mates.size,
+        locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0
+      } }));
+      const vb = viewBasis();
+      const me = W.you >= 0 ? W.rows.get(W.you) : null;
+      dispatchEvent(new CustomEvent('durniti-enemy-sample', { detail: enemies().map(e => {
+        const p = projectWith(vb, e.hx, e.hy, e.hz);
+        return { pid: e.pid, name: e.name, hp: e.hp, d: Math.round(Math.hypot(e.x - (me ? me.x : 0), e.z - (me ? me.z : 0))), sx: p ? Math.round(p.x) : -1, sy: p ? Math.round(p.y) : -1, behind: !p, onscreen: !!p };
+      }) }));
+    } catch (e) {}
+  }
+  setInterval(post, 250);
+  post();
 
-    const t = [];
-    const add = (okay, msg) => t.push((okay ? 'PASS ' : 'FAIL ') + msg);
-    add(S.fires > 0 || S.wire > 0 || S.snapHz > 0, 'socket tapped (snap ' + S.snapHz + 'Hz)');
-    add(S.players.size > 0 || S.bots.size > 0, 'snapshot parsed (' + S.players.size + ' enemies/mates, ' + S.bots.size + ' bots)');
-    add(S.myTeam >= 0 ? !CFG.espMates : true, 'teammates hidden from ESP: ' + (CFG.espMates ? 'no (toggle on)' : 'yes'));
-    add(S.myPid >= 0 && !!S.me, 'self resolved (pid ' + S.myPid + ', team ' + S.myTeam + ')');
-    const vb = viewBasis();
-    add(!!vb && !!vb.exact, 'camera: ' + (vb && vb.exact ? 'three (exact)' : 'fallback (boxes may drift when ADS)'));
-    const a = clientAim(), tgt = a ? pickTarget(a.yaw, a.pitch) : null;
-    add(!!tgt, 'target in ' + CFG.aimFov + '° fov: ' + (tgt ? '#' + (tgt.p.pid ?? tgt.p.id) + ' at ' + tgt.dist.toFixed(1) + 'm, off ' + tgt.off.toFixed(1) + '°' : 'none right now'));
-    const cell = S.recoil[S.lastGun] && S.recoil[S.lastGun][0];
-    add(!!cell && cell.n >= 3, 'recoil table: ' + (cell ? cell.n + ' samples' : 'not learned yet (fire a burst)'));
-    add(!S.guard, 'dguard channel: ' + (S.guard ? 'FLAGGED (' + S.guard + ')' : 'quiet') + '  events: ' + Object.keys(S.events).join(','));
-    add(!S.disarmed || !CFG.autoDisarm, 'auto-disarm: ' + (S.disarmed ? 'TRIPPED (' + S.disarmed + ')' : 'armed'));
-    add(S.bones.size > 0 || !CFG.boneAim, 'bone aim: ' + (CFG.boneAim ? S.bones.size + ' rig bones live, ' + S.boneHits + ' head solves' : 'off (geometry fallback)'));
-    const pf = CFG.humanize ? H() : null;
-    add(true, 'patched natives: ' + S.patchedNatives + ' (WebSocket.send only) | masked ' + (CFG.mask ? 'yes' : 'no'));
-    add(true, 'profile: ' + (pf ? 'react ' + pf.react.toFixed(0) + 'ms, turn ' + pf.turn.toFixed(0) + ' deg, miss ' + (pf.miss * 100).toFixed(0) + '%' : 'off'));
-    add(S.nameCount > 0 || S.players.size === 0, 'names from room roster: ' + S.nameCount);
-    S.testOut = t; S.testAt = nowMs();
-    CFG.hud = true; save();
-    if (CFG.debug) console.log('[selftest]\n' + t.join('\n'));
+  // settings from the panel
+  addEventListener('message', ev => {
+    const d = ev.data;
+    if (!d || !d.__durniti) return;
+    if (d.type === 'settings') Object.assign(S.settings, d.settings || {});
+    if (d.type === 'ping') post();
+  });
+
+  // ============================================================ debug / test surface
+  window.__durnitiApi = {
+    S, W, R,
+    feed: (obj) => onInbound('42' + JSON.stringify(obj)),
+    send: (obj) => onOutbound('42' + JSON.stringify(obj)),
+    enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim,
+    _attachCtl: (o) => { ctl = o; },
+    _setSock: (o) => { sock = o; },
+    keepAlive,
+    get ctl() { return ctl; }
+  };
+})();
+
+;
+// Part 2 app-panel.js (touch UI, localStorage). Contract: postMessage settings in, durniti-telemetry out.
+'use strict';
+
+(() => {
+  if (window.__durnitiUi) return;
+  window.__durnitiUi = true;
+
+  const KEY = 'durnitiSettings';
+  const S = {
+    settings: {
+      esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
+      radar: true, tracers: false, teamCheck: true,
+      aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
+      autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
+      infAmmo: false, noReload: false, noRecoil: true, lead: true
+    },
+    tele: {}
+  };
+  const UIKEY = 'durnitiUI';
+  try { Object.assign(S.settings, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
+  // one-time migration: older saves carry the gated aimbot + pixel cone that never locked
+  S.settings.__v = S.settings.__v || 0;
+  if (S.settings.__v < 7) {
+    S.settings.aimOnFire = false; S.settings.aimFov = 90; S.settings.aimSmooth = 0.9;
+    S.settings.fireRange = 260; S.settings.fireHold = 300;
+    S.settings.noRecoil = true; S.settings.lead = true; S.settings.__v = 7;
+  }
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} };
+  const push = () => { try { window.postMessage({ __durniti: true, type: 'settings', settings: S.settings }, '*'); } catch (e) {} };
+
+  const css = document.createElement('style');
+  css.textContent = `
+#dvp{position:fixed;right:10px;top:calc(10px + env(safe-area-inset-top,0px));width:216px;z-index:2147483646;
+ font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#d8fff0;background:rgba(5,16,11,.93);
+ border:1px solid #1d5b40;border-radius:12px;box-shadow:0 10px 34px rgba(0,0,0,.6);user-select:none;
+ -webkit-user-select:none;touch-action:manipulation}
+#dvp-h{display:flex;align-items:center;gap:7px;padding:9px 10px;border-bottom:1px solid #14402d;cursor:pointer}
+#dvp.min #dvp-h{border-bottom:0}
+#dvp-h b{font-weight:700;letter-spacing:.08em;font-size:11px}
+#dvp-h em{color:#39d98a;font-style:normal;font-weight:700;font-size:10px}
+#dvp-dot{width:8px;height:8px;border-radius:50%;background:#5b6b62;flex:0 0 auto}
+#dvp-dot.on{background:#39d98a;box-shadow:0 0 9px #39d98a}
+#dvp-min{margin-left:auto;color:#7fe0b5;font-size:15px;padding:0 6px}
+#dvp-b{max-height:62vh;overflow:auto;-webkit-overflow-scrolling:touch;padding:8px 10px 10px}
+#dvp.min #dvp-b{display:none}
+#dvp .g{color:#4fb98a;font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;margin:9px 0 5px}
+#dvp .r{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 2px;min-height:34px}
+#dvp .sw{width:38px;height:21px;border-radius:11px;background:#20342a;border:1px solid #2f5a45;position:relative;flex:0 0 auto}
+#dvp .sw:after{content:'';position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#89a99a;transition:transform .14s}
+#dvp .r.on .sw{background:#1c6b45;border-color:#39d98a}
+#dvp .r.on .sw:after{transform:translateX(17px);background:#d8fff0}
+#dvp .st{display:flex;gap:7px;flex-wrap:wrap;color:#8fd9b8;font-size:10px;margin:2px 0 4px}
+#dvp .st b{color:#fff}
+#dvp input[type=range]{width:100%;height:26px;-webkit-appearance:none;background:transparent}
+#dvp input[type=range]::-webkit-slider-runnable-track{height:4px;background:#1b3a2c;border-radius:2px}
+#dvp input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:19px;height:19px;border-radius:50%;background:#39d98a;margin-top:-7px}
+#dvp .q{display:flex;gap:6px;margin-top:9px}
+#dvp .q button{flex:1;min-height:38px;border-radius:9px;border:1px solid #2f5a45;background:#0d271b;color:#d8fff0;font:inherit;font-size:11px}
+#dvp .q button.on{background:#1c6b45;border-color:#39d98a;color:#fff}
+#dvp .n{color:#78b497;font-size:10px;line-height:1.5;margin-top:6px}
+#dvp .w{color:#ffb3ac}
+#dvp-fab{position:fixed;left:8px;top:44%;width:42px;height:42px;border-radius:50%;z-index:2147483645;
+ display:flex;align-items:center;justify-content:center;font:700 15px/1 ui-monospace,monospace;color:#c9ffe6;
+ background:rgba(5,16,11,.88);border:1px solid #1d5b40;box-shadow:0 6px 18px rgba(0,0,0,.55);
+ user-select:none;-webkit-user-select:none;touch-action:none}
+#dvp-fab.on{border-color:#39d98a;color:#fff;box-shadow:0 0 14px rgba(57,217,138,.45)}
+#dvp-fab i{position:absolute;right:3px;top:3px;width:8px;height:8px;border-radius:50%;background:#5b6b62}
+#dvp-fab.on i{background:#39d98a;box-shadow:0 0 8px #39d98a}
+`;
+  (document.head || document.documentElement).appendChild(css);
+
+  const T = [
+    ['ESP', [['esp', 'ESP overlay'], ['box', 'Boxes'], ['health', 'Health bars'], ['name', 'Names'],
+      ['dist', 'Distance'], ['skeleton', 'Skeleton'], ['radar', 'Radar'], ['teamCheck', 'Hide mates']]],
+    ['AIMBOT', [['aim', 'Aimbot + aimlock'], ['aimHead', 'Skull, not chest']]],
+    ['RECOIL', [['noRecoil', 'No recoil'], ['lead', 'Lead moving targets']]],
+    ['AMMO', [['infAmmo', 'Pin magazine'], ['noReload', 'No reload']]]
+  ];
+  const SL = [
+    ['headHeight', 'Aim height', 0, 100, 1, (v) => v + '%', (v) => v / 100, (v) => v * 100],
+    ['aimFov', 'Aim FOV °', 5, 180, 5, (v) => v + '°', (v) => v, (v) => v],
+    ['aimSmooth', 'Snap speed', 5, 100, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
+    ['fireRange', 'Range m', 20, 500, 10, (v) => v + 'm', (v) => v, (v) => v],
+    ['fireHold', 'Lock hold ms', 80, 900, 20, (v) => v + 'ms', (v) => v, (v) => v]
+  ];
+
+  const el = document.createElement('div');
+  el.id = 'dvp';
+  let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>v4</em><span id="dvp-min">—</span></div>
+   <div id="dvp-b"><div class="st"><span>src <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span>you <b id="dvp-you">—</b></span><span id="dvp-lock">idle</span></div>
+   <div class="st"><span>hp <b id="dvp-hp">—</b></span><span>ammo <b id="dvp-am">—</b></span><span>host <b id="dvp-sa">—</b></span></div>
+   <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>draws <b id="dvp-dr">0</b></span></div>`;
+  for (const [grp, rows] of T) {
+    html += `<div class="g">${grp}</div>`;
+    for (const [k, label] of rows) html += `<div class="r" data-k="${k}"><span>${label}</span><span class="sw"></span></div>`;
+  }
+  html += '<div class="g">TUNE</div>';
+  for (const [k, label, mn, mx, st, fmt] of SL) {
+    const val = Math.round((k === 'headHeight' || k === 'aimSmooth' ? S.settings[k] * 100 : S.settings[k]));
+    html += `<div><span style="color:#9fd9bf">${label} <b id="v-${k}">${fmt(val)}</b></span>
+      <input type="range" data-s="${k}" min="${mn}" max="${mx}" step="${st}" value="${val}"></div>`;
+  }
+  html += `<div class="q"><button data-q="aim">AIM</button><button data-q="esp">ESP</button><button data-q="noRecoil">NR</button></div>
+   <div class="n" id="dvp-note"></div>
+   <div class="n">Aim height 0% = jaw bone, 55% = skull centre (headshot), 100% = crown. Ammo pin is
+     client-side only: if <b>host</b> drops to 0 and kills stop, the server is validating.</div>
+   <div class="n" id="dvp-dev" style="color:#6fc79b;letter-spacing:.04em;border-top:1px solid #14402d;padding-top:7px">Developer: <b style="color:#39d98a">Tofazzal Hossain</b></div>`;
+  el.innerHTML = html;
+  // ---- floating button (drag it anywhere, tap to open the panel) --------------
+  const fab = document.createElement('div');
+  fab.id = 'dvp-fab';
+  fab.innerHTML = 'D<i></i>';
+  fab.style.display = 'none';
+  {
+    let dragging = false, dx = 0, dy = 0, moved = 0;
+    const clampTo = (v, max) => Math.max(0, Math.min(max, v));
+    fab.addEventListener('pointerdown', (e) => {
+      dragging = true; moved = 0;
+      const r = fab.getBoundingClientRect();
+      dx = e.clientX - r.left; dy = e.clientY - r.top;
+      try { fab.setPointerCapture(e.pointerId); } catch (err) {}
+      e.stopPropagation();
+    }, { passive: true });
+    fab.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      moved += Math.abs(e.movementX || 0) + Math.abs(e.movementY || 0);
+      const l = clampTo(e.clientX - dx, innerWidth - 44), t = clampTo(e.clientY - dy, innerHeight - 44);
+      fab.style.left = l + 'px'; fab.style.top = t + 'px';
+    }, { passive: true });
+    fab.addEventListener('pointerup', (e) => {
+      dragging = false;
+      try { const u = JSON.parse(localStorage.getItem(UIKEY) || '{}'); u.fx = fab.style.left; u.fy = fab.style.top; localStorage.setItem(UIKEY, JSON.stringify(u)); } catch (err) {}
+      if (moved < 6) { e.preventDefault(); setMin(false); }
+    }, { passive: false });
   }
 
-  function hud(vb) {
-    const a = clientAim();
-    return [
-      'DURNITI v1.4',
-      'self ' + (S.myPid >= 0 ? '#' + S.myPid + ' t' + S.myTeam : '?  t' + S.myTeam),
-      'snap ' + S.snapHz + 'Hz  cam ' + (vb && vb.exact ? 'three' : S.camPath === 'none' ? 'fallback' : S.camPath),
-      'fires ' + S.fires + '  locks ' + S.locks + '  tgts ' + S.tgts,
-      'bone ' + (CFG.boneAim ? S.bones.size + 'b/' + S.boneHits : 'off') + '  guard ' + (S.disarmed || S.guard || 'quiet'),
-      'aim ' + (a ? (a.yaw * R2D).toFixed(1) + '/' + (a.pitch * R2D).toFixed(1) : '--') +
-      '  dst ' + [...S.players.values()].filter(p => !(p.flags & FLAG.DEAD) && p.team !== S.myTeam).length,
-      ...(S.testOut && nowMs() - S.testAt < 12000 ? ['', ...S.testOut] : []),
-      ...(CFG.debug ? ['err ' + (S.err || '-')] : [])
-    ].join('\n');
-  }
+  const mount = () => {
+    const top = document.fullscreenElement || document.webkitFullscreenElement;
+    const p = top || document.body || document.documentElement;
+    p.appendChild(el);
+    if (fab && !fab.isConnected) p.appendChild(fab);
+  };
+  mount();
+  setInterval(() => { if (!el.isConnected) mount(); }, 600);
 
-  // ---------------------------------------------------------------- menu
-  function buildPanel() {
-    const el = document.createElement('div');
-    el.style.cssText = `position:fixed;right:14px;top:14px;width:238px;z-index:2147483002;display:none;
-      background:${COL.back};backdrop-filter:blur(8px);border:1px solid rgba(126,240,192,.35);border-radius:10px;
-      padding:10px;max-height:78vh;overflow:auto;font:600 11px/1.5 ui-monospace,monospace;color:${COL.text};box-shadow:0 10px 30px rgba(0,0,0,.5);`;
-    const head = document.createElement('div');
-    head.textContent = 'DURNITI · v1.4';
-    head.style.cssText = 'color:#7ef0c0;letter-spacing:.08em;margin-bottom:8px;cursor:move;user-select:none;';
-    el.appendChild(head);
-    const row = (label, key, type) => {
-      const r = document.createElement('label');
-      r.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 0;cursor:pointer;';
-      const t = document.createElement('span'); t.textContent = label; r.appendChild(t);
-      const i = document.createElement('input');
-      if (type === 'range') {
-        i.type = 'range'; i.min = key.min; i.max = key.max; i.step = key.step; i.value = CFG[key.k];
-        i.style.cssText = 'width:96px;';
-        i.oninput = () => { CFG[key.k] = Number(i.value); save(); };
-      } else {
-        i.type = 'checkbox'; i.checked = !!CFG[key];
-        i.style.cssText = 'accent-color:#7ef0c0;';
-        i.onchange = () => { CFG[key] = i.checked; save(); };
-      }
-      r.appendChild(i); el.appendChild(r);
-    };
-    const sep = t => {
-      const s = document.createElement('div');
-      s.textContent = t;
-      s.style.cssText = 'margin:8px 0 3px;color:#7ef0c0;opacity:.75;font-size:10px;letter-spacing:.1em;';
-      el.appendChild(s);
-    };
-    sep('ESP');
-    row('enabled', 'esp'); row('boxes', 'box'); row('health', 'health');
-    row('labels', 'name'); row('distance', 'dist'); row('head dot', 'head');
-    row('tracers', 'line'); row('show mates', 'espMates'); row('bots', 'espBots');
-    row('bone head', 'boneAim'); row('humanize', 'humanize'); row('auto disarm', 'autoDisarm');
-    row('profile auto', 'profileAuto');
-    row('react ms', { k: 'reactMs', min: 0, max: 300, step: 10 }, 'range');
-    row('turn cap', { k: 'turnCap', min: 2, max: 60, step: 1 }, 'range');
-    row('miss %', { k: 'missPct', min: 0, max: 60, step: 1 }, 'range');
-    row('radar', 'radar'); row('hp number', 'hpNum'); row('skeleton', 'skeleton');
-    row('range m', { k: 'maxDist', min: 20, max: 500, step: 10 }, 'range');
-    sep('AIM');
-    row('enabled', 'aim');
-    {
-      const r = document.createElement('label');
-      r.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 0;cursor:pointer;';
-      const t = document.createElement('span'); t.textContent = 'wire aim (always)'; r.appendChild(t);
-      const i = document.createElement('input');
-      i.type = 'checkbox'; i.checked = CFG.aimKeyMode === 'always';
-      i.style.cssText = 'accent-color:#7ef0c0;';
-      i.onchange = () => { CFG.aimKeyMode = i.checked ? 'always' : 'fire'; save(); };
-      r.appendChild(i); el.appendChild(r);
+  // ---- interactions ----------------------------------------------------------
+  el.querySelectorAll('[data-k]').forEach((row) => {
+    const k = row.getAttribute('data-k');
+    row.classList.toggle('on', !!S.settings[k]);
+    row.addEventListener('click', () => { S.settings[k] = !S.settings[k]; row.classList.toggle('on', S.settings[k]); save(); push(); }, { passive: true });
+  });
+  el.querySelectorAll('[data-s]').forEach((inp) => {
+    const k = inp.getAttribute('data-s');
+    const spec = SL.find((x) => x[0] === k);
+    inp.addEventListener('input', () => {
+      const raw = +inp.value;
+      S.settings[k] = spec[6](raw);
+      const v = el.querySelector('#v-' + k); if (v) v.textContent = spec[5](raw);
+      save(); push();
+    }, { passive: true });
+  });
+  el.querySelectorAll('[data-q]').forEach((b) => {
+    const k = b.getAttribute('data-q');
+    const sync = () => b.classList.toggle('on', !!S.settings[k]);
+    sync();
+    b.addEventListener('click', () => {
+      S.settings[k] = !S.settings[k]; sync(); save(); push();
+      const row = el.querySelector(`[data-k="${k}"]`); if (row) row.classList.toggle('on', S.settings[k]);
+    }, { passive: true });
+    b.__sync = sync;
+  });
+  // tap the header to close the panel and leave the floating D button; drag the header to move it.
+  const setMin = (v) => {
+    el.classList.toggle('min', !!v);
+    el.style.display = v ? 'none' : '';
+    if (fab) fab.style.display = v ? 'flex' : 'none';
+    const g = el.querySelector('#dvp-min'); if (g) g.textContent = v ? '+' : '—';
+    try { const u = JSON.parse(localStorage.getItem(UIKEY) || '{}'); u.min = !!v; localStorage.setItem(UIKEY, JSON.stringify(u)); } catch (e) {}
+  };
+  const isMin = () => el.classList.contains('min');
+  let lastDragAt = 0;
+  el.querySelector('#dvp-h').addEventListener('click', () => {
+    if (Date.now() - lastDragAt < 350) return;      // this was a drag, not a tap
+    setMin(!isMin());
+  });
+  try {
+    const u = JSON.parse(localStorage.getItem(UIKEY) || '{}');
+    if (u.fx) fab.style.left = u.fx;
+    if (u.fy) fab.style.top = u.fy;
+    if (u.px) { el.style.right = 'auto'; el.style.left = u.px; }
+    if (u.py) el.style.top = u.py;
+    setMin(!!u.min);
+  } catch (e) { setMin(true); }
+
+  // drag by header — touch and mouse
+  const head = el.querySelector('#dvp-h');
+  let drag = null;
+  let moved = 0;
+  const down = (x, y) => { const r = el.getBoundingClientRect(); drag = { dx: x - r.left, dy: y - r.top, ox: x, oy: y }; moved = 0; };
+  const end = () => {
+    if (drag && moved >= 9) {
+      lastDragAt = Date.now();
+      try { const u = JSON.parse(localStorage.getItem(UIKEY) || '{}'); u.px = el.style.left; u.py = el.style.top; localStorage.setItem(UIKEY, JSON.stringify(u)); } catch (e) {}
     }
-    row('FOV deg', { k: 'aimFov', min: 2, max: 120, step: 1 }, 'range');
-    row('max offset', { k: 'maxOffset', min: 5, max: 180, step: 5 }, 'range');
-    row('lead ms', { k: 'leadMs', min: 0, max: 350, step: 10 }, 'range');
-    row('jitter deg', { k: 'jitter', min: 0, max: 2, step: 0.02 }, 'range');
-    row('smooth', { k: 'smooth', min: 0.1, max: 1, step: 0.05 }, 'range');
-    row('recoil comp', 'recoilComp');
-    row('aim bots', 'aimBots');
-    sep('VIEW');
-    row('exact camera', 'camHook'); row('hud', 'hud'); row('debug', 'debug');
-    row('flicker ms', { k: 'espFlicker', min: 0, max: 2000, step: 100 }, 'range');
-    row('hide panel ms', { k: 'panelAutoHide', min: 0, max: 60000, step: 5000 }, 'range');
-    row('mask sources', 'mask');
-    row('master', 'master');
-    {
-      const b = document.createElement('button');
-      b.textContent = 'run self-test';
-      b.style.cssText = 'width:100%;margin-top:8px;padding:7px;border-radius:7px;border:1px solid rgba(126,240,192,.5);' +
-        'background:rgba(126,240,192,.12);color:#7ef0c0;font:700 11px ui-monospace,monospace;cursor:pointer;';
-      b.onclick = () => selfTest();
-      el.appendChild(b);
-    }
+    drag = null;
+  };
+  const move = (x, y) => {
+    if (!drag) return;
+    moved = Math.max(moved, Math.hypot(x - drag.ox, y - drag.oy));
+    el.style.left = Math.max(0, Math.min(innerWidth - 90, x - drag.dx)) + 'px';
+    el.style.top = Math.max(0, Math.min(innerHeight - 46, y - drag.dy)) + 'px';
+    el.style.right = 'auto';
+  };
+  head.addEventListener('touchstart', (e) => { const t = e.touches[0]; down(t.clientX, t.clientY); }, { passive: true });
+  head.addEventListener('touchmove', (e) => { const t = e.touches[0]; move(t.clientX, t.clientY); }, { passive: true });
+  head.addEventListener('touchend', end, { passive: true });
+  head.addEventListener('touchcancel', end, { passive: true });
+  head.addEventListener('mousedown', (e) => down(e.clientX, e.clientY));
+  addEventListener('mousemove', (e) => move(e.clientX, e.clientY));
+  addEventListener('mouseup', end);
 
-    let dg = false, ox = 0, oy = 0;
-    head.style.touchAction = 'none';
-    head.addEventListener('pointerdown', e => { dg = true; ox = e.clientX; oy = e.clientY; head.setPointerCapture?.(e.pointerId); });
-    window.addEventListener('pointerup', () => dg = false);
-    window.addEventListener('pointermove', e => {
-      if (!dg) return;
-      const r = el.getBoundingClientRect();
-      el.style.left = clamp(r.left + e.clientX - ox, 0, window.innerWidth - r.width) + 'px';
-      el.style.top = clamp(r.top + e.clientY - oy, 0, window.innerHeight - 60) + 'px';
-      el.style.right = 'auto';
-      ox = e.clientX; oy = e.clientY;
-    });
-    window.addEventListener('keydown', e => {
-      if (e.code === 'Insert' || e.code === 'F2') {
-        e.preventDefault();
-        el.style.display = el.style.display === 'none' ? 'block' : 'none';
-      }
-    }, true);
-    return el;
-  }
+  // ---- telemetry from page-hook.js ------------------------------------------
+  addEventListener('durniti-telemetry', (e) => {
+    const d = e.detail || {};
+    S.tele = d;
+    const t = (id, v) => { const n = el.querySelector('#' + id); if (n) n.textContent = v; };
+    const dot = el.querySelector('#dvp-dot'); dot.className = d.snapReady ? 'on' : '';
+    if (fab) fab.classList.toggle('on', !!d.snapReady && (d.enemies || 0) >= 0);
+    t('dvp-src', d.src ? d.src + ':' + (d.fireSrc || '-') : (d.snapReady ? 'ok' : 'waiting'));
+    t('dvp-you', (d.you >= 0 ? d.you : '—') + '/' + (d.rows || 0) + (d.side ? ' ' + d.side : ''));
+    t('dvp-en', d.enemies || 0);
+    t('dvp-hp', Number.isFinite(d.hp) ? Math.round(d.hp) : '—');
+    t('dvp-am', Number.isFinite(d.ammo) ? d.ammo : '—');
+    t('dvp-sa', Number.isFinite(d.serverAmmo) ? d.serverAmmo : '—');
+    t('dvp-sh', d.shots || 0);
+    t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
+    t('dvp-dr', d.draws || 0);
+    const lk = el.querySelector('#dvp-lock');
+    lk.textContent = d.locked ? 'LOCKED' : (d.reason || 'no target');
+    lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';
+    el.querySelectorAll('[data-q]').forEach((b) => b.__sync && b.__sync());
+    const note = el.querySelector('#dvp-note');
+    if (!d.snapReady) note.textContent = 'waiting';
+    else if (!d.overlayOn) note.innerHTML = '<span class="w">overlay gone</span>';
+    else if (!d.draws) note.innerHTML = '<span class="w">no draw</span>';
+    else note.textContent = '';
+  });
 
-  // ---------------------------------------------------------------- boot
-  (function boot() {
-    const start = () => { if (document.getElementById('root') || document.body) mount(); else setTimeout(start, 200); };
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
-    else start();
-  })();
-
-  window.DURNITI = { CFG, S, save, onOutbound, onInbound, project, viewBasis, computeAim, resolveSelf, ingestSnap, selfTest, boneTarget, rigOf, guardTick, espVisible, guardTrip, guardPanic, profile };
+  push();
+  setInterval(push, 4000);            // survive a page reload that re-created the hook
+  setInterval(() => window.postMessage({ __durniti: true, type: 'ping' }, '*'), 3000);
 })();
