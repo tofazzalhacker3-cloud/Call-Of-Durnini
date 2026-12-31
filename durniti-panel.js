@@ -349,20 +349,31 @@
       if (typeof orig !== 'function' || orig.__durniti) return;
       const wrapped = function (force) {
         const r = orig.call(this, force);
-        // Three.js calls updateMatrixWorld for EVERY mesh/bone every frame (often 1000+).
-        // Sample the transforms at ~25 Hz instead of doing Map/regex work 60x per object.
         const t = nowMs();
-        if (t - lastSample < 40) return r;
-        lastSample = t;
-        try {
-          if (this.isPerspectiveCamera) {
+        // The main camera updates 1-2x/frame: NEVER throttle it (a 40ms stale camera moves
+        // every ESP box off-target while turning). Copy projectionMatrix so ADS/zoom/resize
+        // changes are projected exactly like the renderer does.
+        if (this.isPerspectiveCamera) {
+          try {
             R.camCalls++;
             const m = this.matrixWorld.elements;
-            const cand = { px: m[12], py: m[13], pz: m[14], rx: m[0], ry: m[1], rz: m[2], ux: m[4], uy: m[5], uz: m[6], fx: -m[8], fy: -m[9], fz: -m[10], fov: this.fov, aspect: this.aspect, zoom: this.zoom || 1 };
+            const pm = this.projectionMatrix && this.projectionMatrix.elements;
+            const cand = { px: m[12], py: m[13], pz: m[14], rx: m[0], ry: m[1], rz: m[2],
+              ux: m[4], uy: m[5], uz: m[6], fx: -m[8], fy: -m[9], fz: -m[10],
+              fov: this.fov, aspect: this.aspect, zoom: this.zoom || 1,
+              pm: pm ? Array.from(pm) : null };
             R.cams.set(this, { c: cand, at: t });
             if (R.cams.size > 6) { let old = null, ot = Infinity; for (const [k, v] of R.cams) if (v.at < ot) { ot = v.at; old = k; } if (old) R.cams.delete(old); }
             R.cam = cand; R.camAt = t; R.path = 'three'; S.camReady = true;
-          } else if (this.name) {
+          } catch (e) {}
+          return r;
+        }
+        // Three.js calls updateMatrixWorld for EVERY mesh/bone every frame (often 1000+):
+        // sample only named bones at ~25 Hz.
+        if (t - lastSample < 40) return r;
+        lastSample = t;
+        try {
+          if (this.name) {
             let k = R.boneKind.get(this);
             if (k === undefined) { k = boneKind(this.name); R.boneKind.set(this, k); }
             if (k) {
@@ -406,7 +417,7 @@
     else { let best = null, bt = -1; for (const v of R.cams.values()) if (v.at > bt) { bt = v.at; best = v; } if (best && t - bt < 2000) c = best.c; }
     if (c) {
       const tanV = Math.tan((c.fov || 75) * D2R / 2) / (c.zoom || 1);
-      return { exact: true, pos: [c.px, c.py, c.pz], right: [c.rx, c.ry, c.rz], up: [c.ux, c.uy, c.uz], fwd: [c.fx, c.fy, c.fz], tanV, aspect: c.aspect || (innerWidth / innerHeight), w: innerWidth, h: innerHeight };
+      return { exact: true, pos: [c.px, c.py, c.pz], right: [c.rx, c.ry, c.rz], up: [c.ux, c.uy, c.uz], fwd: [c.fx, c.fy, c.fz], tanV, aspect: c.aspect || (innerWidth / innerHeight), w: innerWidth, h: innerHeight, pm: c.pm };
     }
     // no camera yet: 60 deg guess around the snapshot's own eye position
     const me = W.you >= 0 ? W.rows.get(W.you) : null;
@@ -420,8 +431,19 @@
     if (!(z > 0.15)) return null;
     const x = dx * vb.right[0] + dy * vb.right[1] + dz * vb.right[2];
     const y = dx * vb.up[0] + dy * vb.up[1] + dz * vb.up[2];
+    const d = Math.hypot(dx, dy, dz);
+    // Exact Three.js projection: camera-space (x,y,-z,1) through projectionMatrix.
+    // Handles zoom, filmOffset, ADS FOV and resize without any basis/FOV guesswork.
+    if (vb.pm) {
+      const pm = vb.pm, vz = -z;
+      const cw = pm[3] * x + pm[7] * y + pm[11] * vz + pm[15];
+      if (!(cw > 1e-4)) return null;
+      const nx = (pm[0] * x + pm[4] * y + pm[8] * vz + pm[12]) / cw;
+      const ny = (pm[1] * x + pm[5] * y + pm[9] * vz + pm[13]) / cw;
+      return { x: (nx * 0.5 + 0.5) * vb.w, y: (1 - (ny * 0.5 + 0.5)) * vb.h, d };
+    }
     const tanV = vb.tanV;
-    return { x: vb.w / 2 + (x / (z * tanV * vb.aspect)) * (vb.w / 2), y: vb.h / 2 - (y / (z * tanV)) * (vb.h / 2), d: Math.hypot(dx, dy, dz) };
+    return { x: vb.w / 2 + (x / (z * tanV * vb.aspect)) * (vb.w / 2), y: vb.h / 2 - (y / (z * tanV)) * (vb.h / 2), d };
   }
   const project = (p, vb) => projectWith(vb || viewBasis(), p.x, p.y, p.z);
 
@@ -810,8 +832,9 @@
     if (!feet) return;
     if (feet.d > 400) return;
     const h = crown ? Math.max(10, Math.abs(feet.y - crown.y)) : Math.max(10, (1.85 * (sceneH / 2) / Math.tan(35 * D2R)) / Math.max(1, feet.d));
-    const w = Math.max(7, h * 0.4);
-    const x = (crown ? crown.x : feet.x) - w / 2, y = Math.min(feet.y, crown ? crown.y : feet.y);
+    if (h > sceneH * 4) return;                       // degenerate projection (camera inside model)
+    const w = Math.max(7, Math.min(h * 0.4, sceneW));
+    const x = feet.x - w / 2, y = Math.min(feet.y, crown ? crown.y : feet.y);
     octx.lineWidth = 1.4; octx.strokeStyle = col;
     if (S.settings.box) octx.strokeRect(x, y, w, h);
     if (S.settings.skeleton && e.rig) drawRig(vb, e.rig, col);
