@@ -88,6 +88,33 @@ Then `selfTest()` prints seven PASS/FAIL lines. Anything FAIL is a real fault, n
 
 ---
 
+## 0c. v1.3 — merged with the panel build, plus a dguard module that is honest about its ceiling
+
+Two things were asked for: fold the newest engine into the panel JS, and add a serious dguard bypass.
+
+### what came in from the panel
+| idea | how it landed here |
+|---|---|
+| **aim at the skull volume, not the 1.55 m guess** | the game renders every rig each frame, so `Object3D.prototype.updateMatrixWorld` already hands us `mixamorigHead` (jaw) and `mixamorigHeadTop` (crown) for free. `boneTarget()` interpolates between them (`headHeight`, default 0.55) and matches a bone pair to a snapshot row by 1.4 m horizontal proximity. No internals, no `remotes` Map, no `getObjectByName` walking. |
+| pre-frame aim timing, radar, tracers | already in the packet layer (aim is written into the outgoing `act f`, which is *before* the host raycasts by definition) |
+
+### what did **not** come in, on purpose
+The panel build reaches the game by patching `Function.prototype.bind` (its capture seam), wrapping `requestAnimationFrame`, `ctl.tryFire`, `ctl.onSnap` and `ctl.sendAct`, and then firing through `ctl.tryFire(false)` with no input behind it. Those are precisely the surfaces the guard watches, and phantom shots are the most obvious aimbot signature there is: the server sees fire actions with no human input stream. None of that is in this engine.
+
+### the dguard module
+1. **Surface audit.** Exactly **one** browser native is patched: `WebSocket.prototype.send`. `selfTest()` prints `patched natives: 1 (WebSocket.send only)`. Nothing from the watchlist is touched — no `Function.prototype.call/apply/bind/toString`, no `Array.prototype.push/splice`, no `Map/WeakMap.set`, no `Object.defineProperty/assign`, no `Object.prototype` accessors, no WebGL draw wrappers.
+2. **No phantom shots.** The rewrite only ever edits a fire action the *player* already produced. At rest the engine is a passive reader.
+3. **Human motion limits.** `reactMs` (110 ms before a newly seen target may be locked), `turnCap` (14°/shot, so no instant 180° flicks), `jitter`, `missChance`, `smooth`, `leadMs`. A lock that cannot happen in one frame cannot be caught in one frame.
+4. **Trip wire + auto-disarm.** Every inbound event name is counted. On `dguard` / `warn` / `kick`: aim rewriting stops on that same frame, the overlay goes away after 6 s, and the whole engine is inert after 20 s. `selfTest()` shows `auto-disarm: armed | TRIPPED (<reason>)`.
+5. **Evidence reduction.** Optional `espFlicker` duty cycle, so a server-side screen capture usually catches an empty overlay.
+
+### the honest ceiling
+There is **no** client-side trick that beats a server-side check. The host owns position, ammo and hit registration, and it can compare your headshot rate against the whole player base. What this module can do is (a) never trip the client-side tells, (b) never look superhuman in the input stream, and (c) go silent the moment the guard channel speaks. Anything stronger than that would be a lie.
+
+`node test-core.js` → **37/37 PASS**, including the new bone-aim, reaction-gate, turn-cap, trip-wire and flicker checks.
+
+---
+
 ## 1. Install
 
 **Desktop.** Tampermonkey → new script → paste `durniti.user.js` → save. Open the game. `Insert` (or `F2`) toggles the panel.

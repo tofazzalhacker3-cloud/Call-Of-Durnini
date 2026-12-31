@@ -95,6 +95,7 @@ for (const r of roster) {
   else if (r[0] !== 10) { r[1] = r[0] * 3; r[3] = 40; }   // everyone else behind the camera
 }
 onInbound(snap(roster, { tm: 0, vx: 0, vz: 0 }));
+D.computeAim(0.02, -0.02, 0, 0); tick(200);        // reaction gate: first sighting is not snapped
 const fire = JSON.parse(onOutbound(pkt('act', ['f', 0, false, 0.02, -0.02, 41])).slice(2))[1];
 const expYaw = Math.atan2(-(0.6 - 0), -(-12 - 0));
 near(fire[3], expYaw, 2e-3, 'fire yaw -> head (expected ' + expYaw.toFixed(4) + ')');
@@ -104,6 +105,7 @@ ok(S.locks === 1 && S.fires === 1, 'diagnostics counted 1 fire, 1 lock');
 console.log('\n4. crouched target drops the aim point by 0.55 m');
 for (const r of roster) if (r[0] === 10) r[7] = 2 | 1;   // CROUCH|GROUND
 onInbound(snap(roster, { tm: 0, vx: 0, vz: 0 }));
+tick(200);
 const fire2 = JSON.parse(onOutbound(pkt('act', ['f', 0, false, 0.02, -0.02, 42])).slice(2))[1];
 const expPitchC = Math.asin((1.0 - 1.55) / Math.hypot(0.6, 12));
 near(fire2[4], expPitchC, 3e-3, 'crouched head pitch (expected ' + expPitchC.toFixed(4) + ')');
@@ -142,6 +144,7 @@ CFG.aimKeyMode = 'fire';
 
 console.log('\n8. recoil learning from trace endpoints');
 CFG.recoilComp = true; S.recoil = {}; S.shots.length = 0;
+D.computeAim(0, 0, 0, 0); tick(200);            // clear the reaction gate once for the burst
 for (let i = 0; i < 60; i++) {
   S.lastShotAt = 0; S.shotIdx = 0;              // force burst index 0 so one cell accumulates
   const a = JSON.parse(onOutbound(pkt('act', ['f', 0, false, 0.0, 0.0, 200 + i])).slice(2))[1];
@@ -184,6 +187,58 @@ onInbound('438' + JSON.stringify([{ ok: 1, me: 7 }]).replace('[', '['));
 S.helloPid = 7;
 onInbound(snap(moving, { tm: 0, vx: 0, vz: 0 }));
 ok(S.myPid === 7, 'hello pid 7 adopted -> ' + S.myPid);
+
+/* ================================================================= v1.3 */
+console.log('\n12. v1.3 bone aim - skull volume, not the 1.55 m guess');
+CFG.humanize = false; CFG.reactMs = 0; CFG.jitter = 0; CFG.missChance = 0; CFG.smooth = 1;
+CFG.aimBone = 'head'; CFG.boneAim = true; CFG.headHeight = 0.55; CFG.aimFov = 90; CFG.leadMs = 0;
+for (const r of roster) if (r[0] === 10) { r[1] = 0.6; r[2] = 0; r[3] = -12; r[7] = 1; }
+for (const r of roster) if (r[0] === 7) { r[1] = 0; r[2] = 0; r[3] = 0; r[4] = 0; r[5] = 0; }
+onInbound(snap(roster, { tm: 0, vx: 0, vz: 0 }));
+S.bones.clear();
+S.bones.set('headBone', { k: 1, x: 0.6, y: 1.52, z: -12, at: performance.now() });
+S.bones.set('crownBone', { k: 2, x: 0.6, y: 1.72, z: -12, at: performance.now() });
+const bt = D.boneTarget(S.players.get(10));
+near(bt && bt.y, 1.52 + 0.2 * 0.55, 1e-6, 'bone target sits 55% up the skull');
+const bfire = JSON.parse(onOutbound(pkt('act', ['f', 0, false, 0, 0, 61])).slice(2))[1];
+const bPitch = Math.asin((1.63 - 1.55) / Math.hypot(0.6, 12));
+near(bfire[4], bPitch, 3e-3, 'fire pitch uses the bone, not the 1.55 m fallback');
+for (const v of S.bones.values()) v.at = performance.now() - 1000;
+ok(!D.boneTarget(S.players.get(10)), 'stale bones are ignored');
+
+console.log('\n13. v1.3 human motion limits');
+CFG.humanize = true; CFG.reactMs = 110; CFG.turnCap = 14; CFG.maxOffset = 180; CFG.aimFov = 180;
+CFG.boneAim = false;
+for (const r of roster) { if (r[0] === 10) { r[1] = 0; r[3] = 12; } if (r[0] !== 10 && r[0] !== 7) { r[1] = r[0] * 3; r[3] = 40; } }
+onInbound(snap(roster, { tm: 0, vx: 0, vz: 0 }));
+S.seenPids.clear();
+ok(D.computeAim(0, 0, 0, 0) === null, 'first sighting of a target is not snapped onto');
+tick(50); ok(D.computeAim(0, 0, 0, 0) === null, 'still inside the 110 ms reaction window');
+tick(80); const ca = D.computeAim(0, 0, 0, 0);
+const turned = Math.abs(ca ? ca.yaw : 0) * 180 / Math.PI;
+ok(!!ca && turned <= 14.01, 'a 180 deg flick is capped at ' + CFG.turnCap + ' deg/shot (got ' + turned.toFixed(2) + ')');
+
+console.log('\n14. v1.3 dguard: trip, disarm, then go inert');
+CFG.humanize = false; CFG.aim = true; CFG.autoDisarm = true; CFG.esp = true; CFG.master = true;
+S.disarmed = ''; S.guard = '';
+onInbound(pkt('dguard', { k: 'aimbot' }));
+ok(S.guard === 'aimbot' && S.disarmed === 'dguard:aimbot', 'dguard frame recorded');
+ok(CFG.aim === false, 'aim rewriting stops on the frame the flag arrives');
+D.guardTick();
+ok(CFG.esp === true, 'ESP survives the first 6 s (you can still see what is happening)');
+tick(6500); D.guardTick();
+ok(CFG.esp === false, 'ESP switches itself off after 6 s');
+tick(15000); D.guardTick();
+ok(CFG.master === false, 'engine is completely inert after 20 s');
+CFG.master = true; CFG.esp = true; CFG.aim = true; S.disarmed = ''; S.guard = '';
+
+console.log('\n15. v1.3 stealth surface');
+CFG.espFlicker = 500;
+CLOCK = 1000; ok(D.espVisible() === true, 'flicker: overlay visible in the first half of the cycle');
+CLOCK = 1200; ok(D.espVisible() === true, 'still visible at +200 ms');
+CLOCK = 1600; ok(D.espVisible() === false, 'hidden at +600 ms (nothing to screenshot)');
+CFG.espFlicker = 0; ok(D.espVisible() === true, 'flicker off means always visible');
+ok(S.patchedNatives === 1, 'exactly ' + S.patchedNatives + ' browser native patched (WebSocket.send)');
 
 console.log('\n----------------------------------------');
 console.log(fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED');

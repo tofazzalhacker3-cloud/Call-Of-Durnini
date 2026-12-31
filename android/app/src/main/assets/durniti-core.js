@@ -1,5 +1,5 @@
 // language: JavaScript, file: durniti-core.js, target: play.callofdurniti.com (userscript + Android WebView)
-// Engine for Call of Durniti. Packet-layer aim / ESP / recoil compensation. v1.2
+// Engine for Call of Durniti. Packet-layer aim / ESP / recoil compensation. v1.3
 //
 // Wire facts (read out of the shipped bundle: index-C6xERIJy / skins-BF7o2Qpk / viewsize-BP5t1iKt / room-Bo4MBUjS):
 //   out : ws.send('42' + JSON.stringify([event, payload]))
@@ -36,6 +36,10 @@
     aim: true, aimKeyMode: 'fire', aimBone: 'head',
     aimFov: 18, maxOffset: 45, leadMs: 90, smooth: 0.85, jitter: 0.28, missChance: 0,
     aimBots: false, pitchClamp: 1.55, recoilComp: true,
+    // v1.3 - skull-volume aiming from the game's own rig, plus human motion limits
+    boneAim: true, headHeight: 0.55, humanize: true, reactMs: 110, turnCap: 14,
+    // v1.3 - dguard hardening
+    autoDisarm: true, espFlicker: 0, stealth: false,
     camHook: true, hud: true, debug: false
   }, (() => { try { return JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { return {}; } })());
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(CFG)); } catch (e) {} };
@@ -48,7 +52,9 @@
     sentAims: [], fires: 0, locks: 0, tgts: 0, wire: 0,
     cam: null, camAt: 0, camPath: 'none', camScore: -1, hookLog: [], camCalls: 0, camMap: new Map(),
     recoil: {}, shots: [], shotIdx: 0, lastShotAt: 0, lastGun: -1,
-    target: null, lastAim: null, selfTries: 0, err: '', events: {}, guard: ''
+    target: null, lastAim: null, selfTries: 0, err: '', events: {}, guard: '',
+    bones: new Map(), boneHits: 0, boneAt: 0, targetAt: 0, lockPid: null, seenPids: new Map(),
+    disarmed: '', disarmAt: 0, patchedNatives: 0, boneKindCache: new WeakMap()
   };
 
   // ---------------------------------------------------------------- math
@@ -278,13 +284,36 @@
     if (CFG.aimBots) for (const b of S.bots.values()) { if (!(b.flags & FLAG.DEAD)) out.push(b); }
     return out;
   }
+  // nearest live head/crown bone to a snapshot row: the rig stands exactly on the player, so a
+  // 1.4 m horizontal match is unambiguous even with ten players in one street.
+  function boneTarget(p) {
+    if (!CFG.boneAim || !S.bones.size) return null;
+    const t = nowMs();
+    let base = null, crown = null, bd = 1.4, cd = 1.4;
+    for (const b of S.bones.values()) {
+      if (t - b.at > 320) continue;
+      const d = Math.hypot(b.x - p.x, b.z - p.z);
+      if (b.k === 1) { if (d < bd) { bd = d; base = b; } }
+      else if (d < cd) { cd = d; crown = b; }
+    }
+    if (!base || Math.abs(base.y - p.y) > 2.4) return null;
+    S.boneHits++; S.boneAt = t;
+    const hh = clamp(Number(CFG.headHeight) || 0.55, 0, 1);
+    if (crown && crown.y > base.y + 0.02) {
+      return { x: base.x + (crown.x - base.x) * hh, y: base.y + (crown.y - base.y) * hh, z: base.z + (crown.z - base.z) * hh, bone: true };
+    }
+    return { x: base.x, y: base.y + 0.12 + 0.10 * hh, z: base.z, bone: true };
+  }
+
   function pickTarget(baseYaw, basePitch) {
     const eye = eyePos();
     if (!eye) return null;
     let best = null, bestScore = Infinity;
     for (const p of candidates()) {
-      const [tx, , tz] = predict(p);
-      const ty = p.y + (CFG.aimBone === 'chest' ? 1.15 : headH(p.flags));
+      const [px, , pz] = predict(p);
+      const bt = CFG.aimBone === 'head' ? boneTarget(p) : null;
+      const tx = bt ? bt.x : px, tz = bt ? bt.z : pz;
+      const ty = bt ? bt.y : p.y + (CFG.aimBone === 'chest' ? 1.15 : headH(p.flags));
       const dx = tx - eye[0], dy = ty - eye[1], dz = tz - eye[2];
       const dist = Math.hypot(dx, dy, dz);
       if (dist < 0.6 || dist > CFG.maxDist) continue;
@@ -300,11 +329,26 @@
     const t = pickTarget(baseYaw, basePitch);
     if (!t) { S.target = null; return null; }
     S.tgts++;
+    // reaction time: a target is not snapped onto the instant it is first seen. Tracked per pid so
+    // a crowded scene (two enemies trading "best") can never stall the lock permanently.
+    const pid = t.p.pid ?? t.p.id ?? null;
+    const now = nowMs();
+    S.lockPid = pid;
+    if (CFG.humanize && CFG.reactMs > 0 && pid != null) {
+      const seen = S.seenPids.get(pid);
+      if (seen === undefined) {
+        S.seenPids.set(pid, now);
+        if (S.seenPids.size > 32) { let ok = null, ot = Infinity; for (const [k, v] of S.seenPids) if (v < ot) { ot = v; ok = k; } if (ok !== null) S.seenPids.delete(ok); }
+        S.target = pid; return null;
+      }
+      if (now - seen < CFG.reactMs) { S.target = pid; return null; }
+    }
     let yaw = t.yaw, pitch = t.pitch;
     const rc = recoilOf(gun, idx);
     yaw -= rc.y; pitch -= rc.p;
     let dy = wrapPi(yaw - baseYaw), dp = pitch - basePitch;
-    const maxOff = CFG.maxOffset * D2R, mag = Math.hypot(dy, dp);
+    const capDeg = CFG.humanize ? Math.min(CFG.maxOffset, Math.max(1, CFG.turnCap)) : CFG.maxOffset;
+    const maxOff = capDeg * D2R, mag = Math.hypot(dy, dp);
     if (mag > maxOff) { const k = maxOff / mag; dy *= k; dp *= k; }
     if (CFG.smooth < 1) { dy *= CFG.smooth; dp *= CFG.smooth; }
     yaw = baseYaw + dy; pitch = clamp(basePitch + dp, -CFG.pitchClamp, CFG.pitchClamp);
@@ -400,13 +444,39 @@
         if (typeof pl.you === 'object' && pl.you && typeof pl.you.pid === 'number') S.roomPid = pl.you.pid;
       }
     }
-    else if (ev === 'dguard') { S.guard = (arr[1] && arr[1].k) || 'flag'; S.err = 'DGUARD ' + S.guard; }
-    else if (ev === 'warn') { S.guard = 'warn'; S.err = 'DGUARD warn ' + JSON.stringify(arr[1]).slice(0, 80); }
+    else if (ev === 'dguard') { S.guard = String((arr[1] && arr[1].k) || 'flag'); S.err = 'DGUARD ' + S.guard; guardTrip('dguard:' + S.guard); }
+    else if (ev === 'warn') { S.guard = 'warn'; S.err = 'DGUARD warn ' + JSON.stringify(arr[1]).slice(0, 80); guardTrip('warn'); }
+    else if (ev === 'kick' || ev === 'ban') { S.guard = ev; guardTrip(ev); }
+  }
+
+  // ---------------------------------------------------------------- dguard
+  // No packet trick beats a server-side check: the host owns position, ammo and hit registration,
+  // and it can compare your accuracy against everyone else's. What can save an account is (a) never
+  // tripping the client-side tells and (b) going inert the instant the guard channel speaks.
+  function guardTrip(why) {
+    S.disarmed = why; S.disarmAt = nowMs();
+    if (!CFG.autoDisarm) return;
+    CFG.aim = false;              // stop rewriting for good
+    CFG.aimKeyMode = 'fire';      // and never fall back to an always-on variant
+    save();
+    S.err = 'GUARD ' + why + ' -> aim off';
+  }
+  function guardTick() {
+    if (!S.disarmed || !CFG.autoDisarm) return;
+    const dt = nowMs() - S.disarmAt;
+    if (dt > 6000 && CFG.esp) { CFG.esp = false; save(); }
+    if (dt > 20000 && CFG.master) { CFG.master = false; save(); }
+  }
+  function espVisible() {
+    const f = Number(CFG.espFlicker) || 0;
+    if (f <= 0) return true;
+    return (nowMs() % (f * 2)) < f;          // half the time there is nothing to capture
   }
 
   // ---------------------------------------------------------------- socket tap
   const tapped = new WeakSet();
   const nativeSend = WebSocket.prototype.send;
+  S.patchedNatives = 1;   // WebSocket.prototype.send, and nothing else dguard watches
   Object.defineProperty(WebSocket.prototype, 'send', {
     configurable: true, writable: true, enumerable: false,
     value: function (data) {
@@ -455,6 +525,25 @@
         if (typeof orig !== 'function' || orig.__durniti) return;
         const wrapped = function (force) {
           const r = orig.call(this, force);
+          // bone capture: the game renders every rig each frame, so its skeleton is free data.
+          // Mixamo names are mixamorigHead (jaw) and mixamorigHeadTop (crown); the skull centre is
+          // between them, and that is the point tryFire's raycast has to hit for a headshot.
+          if (CFG.boneAim) {
+            const nm = this.name;
+            if (nm) {
+              let bk = S.boneKindCache.get(this);
+              if (bk === undefined) {
+                bk = 0;
+                if (nm.length < 32 && nm.indexOf('ead') > 0) bk = /head\s*(top|end)/i.test(nm) ? 2 : /head/i.test(nm) ? 1 : 0;
+                S.boneKindCache.set(this, bk);
+              }
+              if (bk) {
+                const mm = this.matrixWorld.elements;
+                S.bones.set(this.uuid, { k: bk, x: mm[12], y: mm[13], z: mm[14], at: nowMs() });
+                if (S.bones.size > 80) for (const [kk, vv] of S.bones) if (nowMs() - vv.at > 500) S.bones.delete(kk);
+              }
+            }
+          }
           if (this.isPerspectiveCamera) {
             S.camCalls++;
             try {
@@ -588,10 +677,11 @@
 
   function loop() {
     requestAnimationFrame(loop);
+    guardTick();
     if (!cv) return;
     cx.clearRect(0, 0, window.innerWidth, window.innerHeight);
     const vb = viewBasis();
-    if (CFG.master && CFG.esp && vb) {
+    if (CFG.master && CFG.esp && vb && espVisible()) {
       cx.lineWidth = 1.5;
       for (const p of S.players.values()) {
         if (p.flags & FLAG.DEAD) continue;
@@ -668,6 +758,9 @@
     const cell = S.recoil[S.lastGun] && S.recoil[S.lastGun][0];
     add(!!cell && cell.n >= 3, 'recoil table: ' + (cell ? cell.n + ' samples' : 'not learned yet (fire a burst)'));
     add(!S.guard, 'dguard channel: ' + (S.guard ? 'FLAGGED (' + S.guard + ')' : 'quiet') + '  events: ' + Object.keys(S.events).join(','));
+    add(!S.disarmed || !CFG.autoDisarm, 'auto-disarm: ' + (S.disarmed ? 'TRIPPED (' + S.disarmed + ')' : 'armed'));
+    add(S.bones.size > 0 || !CFG.boneAim, 'bone aim: ' + (CFG.boneAim ? S.bones.size + ' rig bones live, ' + S.boneHits + ' head solves' : 'off (geometry fallback)'));
+    add(true, 'patched natives: ' + S.patchedNatives + ' (WebSocket.send only) | humanize ' + (CFG.humanize ? CFG.reactMs + 'ms react / ' + CFG.turnCap + ' deg cap' : 'off'));
     S.testOut = t; S.testAt = nowMs();
     CFG.hud = true; save();
     console.log('[DURNITI selftest]\n' + t.join('\n'));
@@ -676,10 +769,11 @@
   function hud(vb) {
     const a = clientAim();
     return [
-      'DURNITI v1.2',
+      'DURNITI v1.3',
       'self ' + (S.myPid >= 0 ? '#' + S.myPid + ' t' + S.myTeam : '?  t' + S.myTeam),
       'snap ' + S.snapHz + 'Hz  cam ' + (vb && vb.exact ? 'three' : S.camPath === 'none' ? 'fallback' : S.camPath),
       'fires ' + S.fires + '  locks ' + S.locks + '  tgts ' + S.tgts,
+      'bone ' + (CFG.boneAim ? S.bones.size + 'b/' + S.boneHits : 'off') + '  guard ' + (S.disarmed || S.guard || 'quiet'),
       'aim ' + (a ? (a.yaw * R2D).toFixed(1) + '/' + (a.pitch * R2D).toFixed(1) : '--') +
       '  dst ' + [...S.players.values()].filter(p => !(p.flags & FLAG.DEAD) && p.team !== S.myTeam).length,
       ...(S.testOut && nowMs() - S.testAt < 12000 ? ['', ...S.testOut] : []),
@@ -694,7 +788,7 @@
       background:${COL.back};backdrop-filter:blur(8px);border:1px solid rgba(126,240,192,.35);border-radius:10px;
       padding:10px;max-height:78vh;overflow:auto;font:600 11px/1.5 ui-monospace,monospace;color:${COL.text};box-shadow:0 10px 30px rgba(0,0,0,.5);`;
     const head = document.createElement('div');
-    head.textContent = 'DURNITI · v1.2';
+    head.textContent = 'DURNITI · v1.3';
     head.style.cssText = 'color:#7ef0c0;letter-spacing:.08em;margin-bottom:8px;cursor:move;user-select:none;';
     el.appendChild(head);
     const row = (label, key, type) => {
@@ -723,6 +817,7 @@
     row('enabled', 'esp'); row('boxes', 'box'); row('health', 'health');
     row('labels', 'name'); row('distance', 'dist'); row('head dot', 'head');
     row('tracers', 'line'); row('show mates', 'espMates'); row('bots', 'espBots');
+    row('bone head', 'boneAim'); row('humanize', 'humanize'); row('auto disarm', 'autoDisarm');
     row('range m', { k: 'maxDist', min: 20, max: 500, step: 10 }, 'range');
     sep('AIM');
     row('enabled', 'aim');
@@ -783,5 +878,5 @@
     else start();
   })();
 
-  window.DURNITI = { CFG, S, save, onOutbound, onInbound, project, viewBasis, computeAim, resolveSelf, ingestSnap, selfTest };
+  window.DURNITI = { CFG, S, save, onOutbound, onInbound, project, viewBasis, computeAim, resolveSelf, ingestSnap, selfTest, boneTarget, guardTick, espVisible, guardTrip };
 })();

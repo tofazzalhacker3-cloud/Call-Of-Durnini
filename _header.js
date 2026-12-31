@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         DURNITI — packet aim / ESP / recoil comp
 // @namespace    smith.workshop.durniti
-// @version      1.2.0
+// @version      1.3.0
 // @description  Wire-layer aim, ESP overlay and self-learning recoil compensation for play.callofdurniti.com. No native hooks, no synthetic input.
 // @author       smith
 // @match        https://callofdurniti.com/*
