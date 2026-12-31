@@ -30,6 +30,7 @@
       radar: true, tracers: false, teamCheck: true,
       aim: true, aimHead: true, anyAimHead: true, headBias: 0.18, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
+      autoKill: true, autoKillRate: 130,
       infAmmo: false, noReload: false, noRecoil: true, lead: true, __v: 7
     },
     stats: {
@@ -292,7 +293,9 @@
     else if (arr[0] === 'act' && arr[1] && typeof arr[1] === 'object' && !Array.isArray(arr[1]) && arr[1].k === 'f') act = arr[1].a;
     if (Array.isArray(act)) {
       S.stats.shots++;
+      if (act.length >= 5) S.fireTpl = act.slice();
       const gun = act[1] | 0;
+      S.weaponSlot = gun;
       let yaw = +act[3], pitch = +act[4];
       if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return str;
       const t = nowMs();
@@ -621,7 +624,8 @@
     return {
       yaw: baseYaw + dYaw * k,
       pitch: clamp(basePitch + dPitch * k, -1.54, 1.54),
-      eye, pid: best.e.pid, head: !!(S.settings.aimHead && (best.e.bone || best.body)),
+      eye, pid: best.e.pid, head: !!S.settings.aimHead,   // the resolved point IS the skull
+      bone: !!best.e.bone,
       body: !!best.body,
       dist: best.d, off: best.off, lead: S.settings.lead ? +(best.tx - best.e.hx).toFixed(2) : 0
     };
@@ -849,10 +853,53 @@
     octx.restore();
   }
 
+  // ============================================================ auto kill
+  // No key, no click, no fire from the player: whenever an enemy stands in front of us the panel
+  // pulls the trigger on its own and every shot already carries the skull aim, so the hit resolves
+  // on the head. The server still has to receive a fire event - that cannot be faked away - but
+  // nothing at all is pressed here.
+  function autoKillStep(t) {
+    S.akOn = false;
+    if (!S.settings.autoKill || S.guard || !sock || sock.readyState !== 1) return;
+    if (!S.settings.aim) { S.akWhy = 'aim off'; return; }
+    const am = S.stats.serverAmmo;
+    if (am !== null && am <= 0) { S.akWhy = 'mag khali — reload (R)'; return; }
+    if (t - (S.akAt || 0) < clamp(S.settings.autoKillRate, 60, 1000)) return;
+    const c = findCtl();
+    let yaw = c ? Number(c.yaw) : NaN, pitch = c ? Number(c.pitch) : NaN;
+    if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) {
+      if (!S.lastIn) { S.akWhy = 'no view'; return; }
+      yaw = +S.lastIn.p[3] || 0; pitch = +S.lastIn.p[4] || 0;
+    }
+    const aim = aimFor(yaw, pitch, S.shotIdx, true);          // a shot is always a hard lock
+    if (!aim) { S.akWhy = S.reason; return; }
+    // the picture has to agree with the shot: move the visible crosshair onto the skull too
+    if (c) {
+      c.yaw = aim.yaw; c.pitch = clamp(aim.pitch, -1.54, 1.54);
+      if (typeof c.lookYaw === 'number') c.lookYaw = c.yaw;
+      if (typeof c.lookPitch === 'number') c.lookPitch = c.pitch;
+    }
+    const slot = Number.isFinite(S.weaponSlot) ? S.weaponSlot | 0 : (S.fireTpl ? S.fireTpl[1] | 0 : 0);
+    const act = (S.fireTpl && S.fireTpl.length >= 5) ? S.fireTpl.slice(0, 6) : ['f', slot, 0, 0, 0, 0];
+    while (act.length < 5) act.push(0);
+    act[1] = slot; act[3] = r4(aim.yaw); act[4] = r4(aim.pitch);
+    S.seqOut = (S.seqOut | 0) + 1;
+    if (act.length > 5) act[5] = S.seqOut;
+    S.akAt = t; S.akOn = true; S.akWhy = '';
+    S.shotIdx = (t - S.lastShotAt < 450) ? (S.shotIdx || 0) + 1 : 0;
+    S.lastGun = slot; S.lastShotAt = t; S.fireSrc = 'auto';
+    S.lastShot = { at: t, eye: aim.eye, yaw: act[3], pitch: act[4], gun: slot, idx: S.shotIdx, head: aim.head, pid: aim.pid };
+    if (aim.pid != null) S.targets.set(aim.pid, t);
+    S.akShots = (S.akShots || 0) + 1;
+    const f = '42' + JSON.stringify(['act', act]);
+    try { nativeSend.call(sock, f); } catch (e) { try { sock.send(f); } catch (e2) {} }
+  }
+
   // ============================================================ frame loop
   function loop() {
     try { applyCtlAim(nowMs()); } catch (e) {}
     try { keepAlive(nowMs()); } catch (e) {}
+    try { autoKillStep(nowMs()); } catch (e) {}
     try { drawPhase(); } catch (e) {}
     requestAnimationFrame(loop);
   }
@@ -902,6 +949,8 @@
     const e = list[0];
     const d = Math.hypot(e.x - S.eye[0], e.z - S.eye[2]);
     if (d > S.settings.fireRange) return 'শত্রু ' + Math.round(d) + 'm — Range বাড়াও (' + S.settings.fireRange + 'm)';
+    if (S.settings.autoKill && S.akOn) return 'AUTO KILL · pid ' + (S.lastShot && S.lastShot.pid != null ? S.lastShot.pid : e.pid) + ' · ' + Math.round(d) + 'm · ' + (S.akShots || 0) + ' shots';
+    if (S.settings.autoKill && S.akWhy && S.akWhy.indexOf('mag') === 0) return S.akWhy;
     if (!S.inSeen && !S.actSeen) return 'ইনপুট ফ্রেম নেই — নিজে পাঠাচ্ছে (inj ' + (S.stats.inject || 0) + ')';
     return 'LOCKED pid ' + (S.lastAimPid == null ? e.pid : S.lastAimPid) + ' · ' + Math.round(d) + 'm';
   }
@@ -921,6 +970,7 @@
         teamGuess: S.teamGuess, src: (st.inLock || st.locks || st.ctlAim) ? (ctl ? 'ctl' : 'wire') : (ctl ? 'ctl' : 'idle'),
         you: W.you, rows: W.rows.size, side: mySide(), mates: W.mates.size,
         inSeen: S.inSeen || 0, actSeen: S.actSeen || 0, verdict: verdict(),
+        autoKill: !!S.settings.autoKill, akOn: !!S.akOn, akShots: S.akShots || 0, akWhy: S.akWhy || '',
         locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0
       } }));
       const vb = viewBasis();
@@ -959,7 +1009,7 @@
     enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim, verdict, aimPoint,
     _attachCtl: (o) => { ctl = o; },
     _setSock: (o) => { sock = o; },
-    keepAlive,
+    keepAlive, autoKillStep,
     get ctl() { return ctl; }
   };
 })();
@@ -979,6 +1029,7 @@
       radar: true, tracers: false, teamCheck: true,
       aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
+      autoKill: true, autoKillRate: 130,
       infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
     tele: {}
@@ -1044,7 +1095,8 @@
   const T = [
     ['ESP', [['esp', 'ESP overlay'], ['box', 'Boxes'], ['health', 'Health bars'], ['name', 'Names'],
       ['dist', 'Distance'], ['skeleton', 'Skeleton'], ['radar', 'Radar'], ['teamCheck', 'Hide mates']]],
-    ['AIMBOT', [['aim', 'Aimbot + aimlock'], ['aimHead', 'Skull, not chest'], ['anyAimHead', 'Body shot → head']]],
+    ['AIMBOT', [['aim', 'Aimbot + aimlock'], ['aimHead', 'Skull, not chest'], ['anyAimHead', 'Body shot → head'],
+      ['autoKill', 'Auto kill (no fire)']]],
     ['RECOIL', [['noRecoil', 'No recoil'], ['lead', 'Lead moving targets']]],
     ['AMMO', [['infAmmo', 'Pin magazine'], ['noReload', 'No reload']]]
   ];
@@ -1054,7 +1106,8 @@
     ['aimSmooth', 'Snap speed', 5, 100, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
     ['headBias', 'Head bias', 0, 60, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
     ['fireRange', 'Range m', 20, 500, 10, (v) => v + 'm', (v) => v, (v) => v],
-    ['fireHold', 'Lock hold ms', 80, 900, 20, (v) => v + 'ms', (v) => v, (v) => v]
+    ['fireHold', 'Lock hold ms', 80, 900, 20, (v) => v + 'ms', (v) => v, (v) => v],
+    ['autoKillRate', 'Auto kill rate', 60, 500, 10, (v) => v + 'ms', (v) => v, (v) => v]
   ];
 
   const el = document.createElement('div');
@@ -1206,7 +1259,7 @@
     t('dvp-hp', Number.isFinite(d.hp) ? Math.round(d.hp) : '—');
     t('dvp-am', Number.isFinite(d.ammo) ? d.ammo : '—');
     t('dvp-sa', Number.isFinite(d.serverAmmo) ? d.serverAmmo : '—');
-    t('dvp-sh', d.shots || 0);
+    t('dvp-sh', (d.shots || 0) + (d.akShots ? '·ak' + d.akShots : ''));
     t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
     t('dvp-ia', (d.inSeen || 0) + '/' + (d.actSeen || 0));
     t('dvp-verdict', d.verdict || '');

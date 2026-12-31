@@ -12,6 +12,7 @@
       radar: true, tracers: false, teamCheck: true,
       aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
+      autoKill: true, autoKillRate: 130,
       infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
     tele: {}
@@ -77,7 +78,8 @@
   const T = [
     ['ESP', [['esp', 'ESP overlay'], ['box', 'Boxes'], ['health', 'Health bars'], ['name', 'Names'],
       ['dist', 'Distance'], ['skeleton', 'Skeleton'], ['radar', 'Radar'], ['teamCheck', 'Hide mates']]],
-    ['AIMBOT', [['aim', 'Aimbot + aimlock'], ['aimHead', 'Skull, not chest'], ['anyAimHead', 'Body shot → head']]],
+    ['AIMBOT', [['aim', 'Aimbot + aimlock'], ['aimHead', 'Skull, not chest'], ['anyAimHead', 'Body shot → head'],
+      ['autoKill', 'Auto kill (no fire)']]],
     ['RECOIL', [['noRecoil', 'No recoil'], ['lead', 'Lead moving targets']]],
     ['AMMO', [['infAmmo', 'Pin magazine'], ['noReload', 'No reload']]]
   ];
@@ -87,7 +89,8 @@
     ['aimSmooth', 'Snap speed', 5, 100, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
     ['headBias', 'Head bias', 0, 60, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
     ['fireRange', 'Range m', 20, 500, 10, (v) => v + 'm', (v) => v, (v) => v],
-    ['fireHold', 'Lock hold ms', 80, 900, 20, (v) => v + 'ms', (v) => v, (v) => v]
+    ['fireHold', 'Lock hold ms', 80, 900, 20, (v) => v + 'ms', (v) => v, (v) => v],
+    ['autoKillRate', 'Auto kill rate', 60, 500, 10, (v) => v + 'ms', (v) => v, (v) => v]
   ];
 
   const el = document.createElement('div');
@@ -239,7 +242,7 @@
     t('dvp-hp', Number.isFinite(d.hp) ? Math.round(d.hp) : '—');
     t('dvp-am', Number.isFinite(d.ammo) ? d.ammo : '—');
     t('dvp-sa', Number.isFinite(d.serverAmmo) ? d.serverAmmo : '—');
-    t('dvp-sh', d.shots || 0);
+    t('dvp-sh', (d.shots || 0) + (d.akShots ? '·ak' + d.akShots : ''));
     t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
     t('dvp-ia', (d.inSeen || 0) + '/' + (d.actSeen || 0));
     t('dvp-verdict', d.verdict || '');
