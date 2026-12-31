@@ -30,7 +30,7 @@
       radar: true, tracers: false, teamCheck: true,
       aim: true, aimHead: true, anyAimHead: true, headBias: 0.18, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
-      autoKill: true, autoKillRate: 130,
+      autoKill: true, autoKillRate: 130, fireLock: true,
       infAmmo: false, noReload: false, noRecoil: true, lead: true, __v: 7
     },
     stats: {
@@ -303,15 +303,15 @@
       const t = nowMs();
       S.shotIdx = (gun === S.lastGun && t - S.lastShotAt < 450) ? S.shotIdx + 1 : 0;
       S.lastGun = gun; S.lastShotAt = t;
-      if (S.guard || (!S.settings.aim && !S.settings.noRecoil)) return str;
+      if (S.guard || (!S.settings.aim && !S.settings.noRecoil && !S.settings.fireLock)) return str;
 
       const eye = eyePos();
       let moved = false, pid = null, head = false;
       S.fireSrc = 'act';
-      if (S.settings.aim) {
+      if (S.settings.aim || S.settings.fireLock) {
         // a shot is a hard lock with a wide cone: the moment the trigger is pulled the bullet goes
         // to the nearest skull in front, even when the crosshair is a few degrees off it
-        const aim = aimFor(yaw, pitch, S.shotIdx, true, Math.max(55, S.settings.aimFov));
+        const aim = shotAim(yaw, pitch, S.shotIdx);
         if (aim) {
           S.aimDelta = Math.round(Math.abs(wrapPi(aim.yaw - yaw)) * R2D * 10) / 10;
           yaw = aim.yaw; pitch = aim.pitch; pid = aim.pid; head = aim.head; moved = true;
@@ -644,6 +644,26 @@
     };
   }
 
+  // ============================================================ shot resolver
+  // Every bullet that leaves the barrel is re-aimed here: the skull point, a cone as wide as the
+  // Aim window (never narrower than 60°), and no way for a toggle to leave a shot on the chest.
+  function shotAim(baseYaw, basePitch, idx) {
+    const keep = { aim: S.settings.aim, any: S.settings.anyAimHead, head: S.settings.aimHead };
+    S.settings.aim = true; S.settings.anyAimHead = true; S.settings.aimHead = true;
+    let a = null;
+    try { a = aimFor(baseYaw, basePitch, idx, true, Math.max(60, S.settings.aimFov)); }
+    catch (e) {}
+    finally {
+      S.settings.aim = keep.aim; S.settings.anyAimHead = keep.any; S.settings.aimHead = keep.head;
+    }
+    return a;
+  }
+  function sendFrame(a) {
+    if (!sock || sock.readyState !== 1) return false;
+    const f = '42' + JSON.stringify(a);
+    try { nativeSend.call(sock, f); return true; } catch (e) { try { sock.send(f); return true; } catch (e2) { return false; } }
+  }
+
   // ============================================================ controller path
   // The packet rewrite is only half the story: the game rebuilds the input it sends from its own
   // aim state every tick, and a local/offline sim never sends an `in` packet at all. Finding that
@@ -921,7 +941,7 @@
   }
   function camLock(cam) {
     const a = S.lockAim;
-    if (!a || S.guard || !S.settings.aim || !cam || !cam.rotation) return;
+    if (!a || S.guard || (!S.settings.aim && !S.settings.fireLock) || !cam || !cam.rotation) return;
     const t = nowMs();
     if (t - a.at > 260) return;                       // nothing fresh: let the game drive again
     const fresh = R.cams.get(cam);
@@ -930,6 +950,29 @@
       cam.rotation.set(clamp(a.pitch, -1.54, 1.54), a.yaw, cam.rotation.z || 0, 'YXZ');
       S.stats.camLock++;
     } catch (e) {}
+  }
+
+  // a single shot through exactly the same resolver, so the diag strip can be trusted
+  function testShot() {
+    const c = findCtl();
+    const yaw = c ? Number(c.yaw) : (S.lastIn ? +S.lastIn.p[3] || 0 : 0);
+    const pitch = c ? Number(c.pitch) : (S.lastIn ? +S.lastIn.p[4] || 0 : 0);
+    const t = nowMs();
+    const aim = shotAim(Number.isFinite(yaw) ? yaw : 0, Number.isFinite(pitch) ? pitch : 0, S.shotIdx);
+    if (!aim) { S.akWhy = 'test shot: ' + S.reason; return false; }
+    const slot = Number.isFinite(S.weaponSlot) ? S.weaponSlot | 0 : 0;
+    const act = (S.fireTpl && S.fireTpl.length >= 5) ? S.fireTpl.slice(0, 6) : ['f', slot, 0, 0, 0, 0];
+    while (act.length < 5) act.push(0);
+    act[1] = slot; act[3] = r4(aim.yaw); act[4] = r4(aim.pitch);
+    S.seqOut = (S.seqOut | 0) + 1;
+    if (act.length > 5) act[5] = S.seqOut;
+    S.aimDelta = Math.round(Math.abs(wrapPi(aim.yaw - (Number.isFinite(yaw) ? yaw : 0))) * R2D * 10) / 10;
+    S.stats.fireRewritten = (S.stats.fireRewritten || 0) + 1;
+    S.stats.testShots = (S.stats.testShots || 0) + 1;
+    S.lockPid = aim.pid;
+    S.lastShot = { at: t, eye: aim.eye, yaw: act[3], pitch: act[4], gun: slot, idx: S.shotIdx, head: aim.head, pid: aim.pid };
+    syncAim(aim.yaw, aim.pitch, t);
+    return sendFrame(['act', act]);
   }
 
   // ============================================================ frame loop
@@ -1011,7 +1054,8 @@
         autoKill: !!S.settings.autoKill, akOn: !!S.akOn, akShots: S.akShots || 0, akWhy: S.akWhy || '',
         locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0,
         fireSeen: st.fireSeen || 0, fireRewritten: st.fireRewritten || 0, camLock: st.camLock || 0,
-        aimDelta: S.aimDelta || 0, ctlFound: !!ctl, hits: st.hits || 0, heads: st.heads || 0
+        aimDelta: S.aimDelta || 0, ctlFound: !!ctl, hits: st.hits || 0, heads: st.heads || 0,
+        testShots: st.testShots || 0, types: Object.entries(S.types || {}).sort((a, b) => b[1] - a[1]).slice(0, 5)
       } }));
       const vb = viewBasis();
       const me = W.you >= 0 ? W.rows.get(W.you) : null;
@@ -1049,7 +1093,7 @@
     enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim, verdict, aimPoint,
     _attachCtl: (o) => { ctl = o; },
     _setSock: (o) => { sock = o; },
-    keepAlive, autoKillStep, camLock, syncAim,
+    keepAlive, autoKillStep, camLock, syncAim, testShot, shotAim,
     get ctl() { return ctl; }
   };
 })();
@@ -1071,7 +1115,7 @@
       radar: true, tracers: false, teamCheck: true,
       aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
-      autoKill: true, autoKillRate: 130,
+      autoKill: true, autoKillRate: 130, fireLock: true,
       infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
     tele: {}
@@ -1149,6 +1193,8 @@
 #dvp-note{font-size:10.5px;color:#7fae9b;margin-top:6px}
 #dvp-diag{font-size:10px;color:#8be3ba;background:rgba(57,217,138,.08);border:1px solid rgba(57,217,138,.14);
  border-radius:9px;padding:5px 8px;margin-top:8px;letter-spacing:.02em}
+#dvp-test{width:100%;margin-top:6px;min-height:32px;border-radius:9px;border:1px solid rgba(57,217,138,.28);
+ background:rgba(57,217,138,.1);color:#bff3d8;font:inherit;font-size:11.5px}
 #dvp-note .w{color:#ffb3ac}
 #dvp-fab{position:fixed;left:10px;top:44%;width:68px;height:68px;border-radius:20px;z-index:2147483645;
  display:flex;align-items:center;justify-content:center;
@@ -1177,6 +1223,7 @@
     ]],
     ['Aim', [
       ['aim', 'Aim assist', 'Locks on while you shoot'],
+      ['fireLock', 'Lock on fire', 'Every bullet snaps to the head'],
       ['aimHead', 'Head shots', 'Always lands on the skull'],
       ['anyAimHead', 'Chest counts as head', 'Body shots snap up to the head'],
       ['autoKill', 'Hands-free kills', 'Fires by itself at anyone in front']
@@ -1212,7 +1259,8 @@
        <div class="pill"><s>Ammo</s><b id="dvp-am">—</b></div>
      </div>
      <div id="dvp-verdict">connecting…</div>
-     <div id="dvp-diag">aim engine warming up…</div>`;
+     <div id="dvp-diag">aim engine warming up…</div>
+     <button id="dvp-test">Test shot — prove the lock</button>`;
   for (const [grp, rows] of T) {
     html += `<div class="g">${grp}</div>`;
     for (const [k, label, hint] of rows) {
@@ -1370,6 +1418,8 @@
       diag.textContent = 'shots ' + rew + '/' + seen + ' onto the head · pulled ' + (d.aimDelta || 0) + '°'
         + ' · view ' + (cam ? 'locked' : 'free') + ' · hits ' + hit;
       diag.style.color = rew && !hit ? '#ffd23f' : '#8be3ba';
+      const tp = (d.types || []).slice(0, 3).map((t) => t[0] + ' ' + t[1]).join(' · ');
+      if (tp) diag.textContent += ' · wire: ' + tp;
     }
     const lk = el.querySelector('#dvp-lock');
     lk.textContent = d.locked ? 'LOCKED' : (d.reason || 'no target');
@@ -1381,6 +1431,17 @@
     else if (!d.draws) note.innerHTML = '<span class="w">no draw</span>';
     else note.textContent = '';
   });
+
+  const testBtn = el.querySelector('#dvp-test');
+  if (testBtn) testBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    try {
+      const api = window.__durnitiApi;
+      const ok = api && api.testShot ? api.testShot() : false;
+      testBtn.textContent = ok ? 'shot sent to the head ✓' : 'no enemy in the aim window';
+      setTimeout(() => { testBtn.textContent = 'Test shot — prove the lock'; }, 1600);
+    } catch (err) { testBtn.textContent = 'test shot failed'; }
+  }, { passive: true });
 
   push();
   setInterval(push, 4000);            // survive a page reload that re-created the hook

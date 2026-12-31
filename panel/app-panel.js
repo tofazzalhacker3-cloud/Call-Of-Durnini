@@ -14,7 +14,7 @@
       radar: true, tracers: false, teamCheck: true,
       aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
-      autoKill: true, autoKillRate: 130,
+      autoKill: true, autoKillRate: 130, fireLock: true,
       infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
     tele: {}
@@ -92,6 +92,8 @@
 #dvp-note{font-size:10.5px;color:#7fae9b;margin-top:6px}
 #dvp-diag{font-size:10px;color:#8be3ba;background:rgba(57,217,138,.08);border:1px solid rgba(57,217,138,.14);
  border-radius:9px;padding:5px 8px;margin-top:8px;letter-spacing:.02em}
+#dvp-test{width:100%;margin-top:6px;min-height:32px;border-radius:9px;border:1px solid rgba(57,217,138,.28);
+ background:rgba(57,217,138,.1);color:#bff3d8;font:inherit;font-size:11.5px}
 #dvp-note .w{color:#ffb3ac}
 #dvp-fab{position:fixed;left:10px;top:44%;width:68px;height:68px;border-radius:20px;z-index:2147483645;
  display:flex;align-items:center;justify-content:center;
@@ -120,6 +122,7 @@
     ]],
     ['Aim', [
       ['aim', 'Aim assist', 'Locks on while you shoot'],
+      ['fireLock', 'Lock on fire', 'Every bullet snaps to the head'],
       ['aimHead', 'Head shots', 'Always lands on the skull'],
       ['anyAimHead', 'Chest counts as head', 'Body shots snap up to the head'],
       ['autoKill', 'Hands-free kills', 'Fires by itself at anyone in front']
@@ -155,7 +158,8 @@
        <div class="pill"><s>Ammo</s><b id="dvp-am">—</b></div>
      </div>
      <div id="dvp-verdict">connecting…</div>
-     <div id="dvp-diag">aim engine warming up…</div>`;
+     <div id="dvp-diag">aim engine warming up…</div>
+     <button id="dvp-test">Test shot — prove the lock</button>`;
   for (const [grp, rows] of T) {
     html += `<div class="g">${grp}</div>`;
     for (const [k, label, hint] of rows) {
@@ -313,6 +317,8 @@
       diag.textContent = 'shots ' + rew + '/' + seen + ' onto the head · pulled ' + (d.aimDelta || 0) + '°'
         + ' · view ' + (cam ? 'locked' : 'free') + ' · hits ' + hit;
       diag.style.color = rew && !hit ? '#ffd23f' : '#8be3ba';
+      const tp = (d.types || []).slice(0, 3).map((t) => t[0] + ' ' + t[1]).join(' · ');
+      if (tp) diag.textContent += ' · wire: ' + tp;
     }
     const lk = el.querySelector('#dvp-lock');
     lk.textContent = d.locked ? 'LOCKED' : (d.reason || 'no target');
@@ -324,6 +330,17 @@
     else if (!d.draws) note.innerHTML = '<span class="w">no draw</span>';
     else note.textContent = '';
   });
+
+  const testBtn = el.querySelector('#dvp-test');
+  if (testBtn) testBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    try {
+      const api = window.__durnitiApi;
+      const ok = api && api.testShot ? api.testShot() : false;
+      testBtn.textContent = ok ? 'shot sent to the head ✓' : 'no enemy in the aim window';
+      setTimeout(() => { testBtn.textContent = 'Test shot — prove the lock'; }, 1600);
+    } catch (err) { testBtn.textContent = 'test shot failed'; }
+  }, { passive: true });
 
   push();
   setInterval(push, 4000);            // survive a page reload that re-created the hook
