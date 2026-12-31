@@ -20,12 +20,17 @@
   try { Object.assign(S.settings, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
   // one-time migration: older saves carry the gated aimbot + pixel cone that never locked
   S.settings.__v = S.settings.__v || 0;
+  if (S.settings.__v < 12) {                      // the aimbot is the product: it starts on
+    S.settings.aim = true; S.settings.aimFov = Math.max(120, S.settings.aimFov || 90);
+    S.settings.__v = 12; save0();
+  }
   if (S.settings.__v < 7) {
     S.settings.aimOnFire = false; S.settings.aimFov = 90; S.settings.aimSmooth = 0.9;
     S.settings.fireRange = 260; S.settings.fireHold = 300;
     S.settings.noRecoil = true; S.settings.lead = true; S.settings.__v = 7;
   }
-  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} };
+  function save0() { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} }
+  const save = () => { S.settings.__v = 12; save0(); };
   const push = () => { try { window.postMessage({ __durniti: true, type: 'settings', settings: S.settings }, '*'); } catch (e) {} };
 
   const css = document.createElement('style');
@@ -147,7 +152,8 @@
   el.querySelectorAll('[data-k]').forEach((row) => {
     const k = row.getAttribute('data-k');
     row.classList.toggle('on', !!S.settings[k]);
-    row.addEventListener('click', () => { S.settings[k] = !S.settings[k]; row.classList.toggle('on', S.settings[k]); save(); push(); }, { passive: true });
+    row.addEventListener('click', () => {
+      S.settings.aimExplicit = true; S.settings[k] = !S.settings[k]; row.classList.toggle('on', S.settings[k]); save(); push(); }, { passive: true });
   });
   el.querySelectorAll('[data-s]').forEach((inp) => {
     const k = inp.getAttribute('data-s');

@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         DURNITI v11 — aimbot + aimlock / ESP / no-recoil
+// @name         DURNITI v12 — aimbot + aimlock / ESP / no-recoil
 // @namespace    tofazzal.hossain.durniti
-// @version      11.0.0
+// @version      12.0.0
 // @description  Head-lock aimbot (lock lives inside the aimbot), bone ESP, teammates hidden, no recoil. Wire + view-state lock, no synthetic input.
 // @author       Tofazzal Hossain
 // @match        https://callofdurniti.com/*
@@ -86,9 +86,13 @@
     WebSocket.prototype.send = function (data) {
       try {
         if (!tapped.has(this)) { tapped.add(this); this.addEventListener('message', ev => { try { onInbound(ev.data); } catch (e) {} }); }
-        if (typeof data === 'string' && data.charCodeAt(0) === 52 && data.slice(0, 3) === '42[') {
-          sock = this;
-          data = onOutbound(data);
+        if (typeof data === 'string' && data.length > 3) {
+          const c0 = data.charCodeAt(0);
+          if (c0 === 52 || c0 === 91) {            // "42[" socket.io frame, or a bare "[" lane frame
+            sock = this;
+            const out = onOutbound(data);
+            if (out !== data) data = out;
+          }
         }
       } catch (e) {}
       return nativeSend.call(this, data);
@@ -252,8 +256,10 @@
   // ============================================================ outbound wire: aim
   function onOutbound(str) {
     S.stats.outSeen = (S.stats.outSeen || 0) + 1;
+    const lead = (str.charCodeAt(0) === 91) ? 0 : 2;    // bare "[" vs "42["
     let arr;
-    try { arr = JSON.parse(str.slice(2)); } catch (e) { return str; }
+    try { arr = JSON.parse(str.slice(lead)); } catch (e) { return str; }
+    const repack = (a) => (lead ? '42' + JSON.stringify(a) : JSON.stringify(a));
     if (!Array.isArray(arr) || typeof arr[0] !== 'string') return str;
     S.types = S.types || {};
     S.types[arr[0]] = (S.types[arr[0]] || 0) + 1;
@@ -290,7 +296,7 @@
       p[1] = r4(c1 * d - s1 * f);
       p[2] = r4(-(s1 * d + c1 * f));
       p[3] = r4(ny); p[4] = r4(np);
-      return '42' + JSON.stringify(arr);
+      return repack(arr);
     }
 
     // fire can arrive as ["act",["f",...]] (the documented shape), ["act",{k:"f",...}] or ["f",...].
@@ -323,7 +329,7 @@
       if (!moved) return str;
       act[3] = r4(yaw); act[4] = r4(pitch);
       S.lastShot = { at: t, eye, yaw: r4(yaw), pitch: r4(pitch), gun, idx: S.shotIdx, head, pid };
-      return '42' + JSON.stringify(arr);
+      return repack(arr);
     }
     return str;
   }
@@ -845,11 +851,23 @@
   // ============================================================ guard
   function guardTrip(ev, pl) {
     const k = (pl && (pl.k || pl.reason)) || ev;
+    S.lastGuard = String(k); S.guardAt = nowMs();
+    if (ev === 'dguard') return;               // anonymous telemetry frame, not an enforcement order
+    if (S.guard) return;                       // one episode at a time
+    S.prevAim = !!S.settings.aim; S.prevEsp = !!S.settings.esp;
     S.guard = String(k);
     S.disarmedAt = nowMs();
-    S.settings.aim = false;          // stop rewriting immediately
-    setTimeout(() => { S.settings.esp = false; }, 6000);
-    setTimeout(() => { S.cleaned = true; if (canvas) { canvas.remove(); canvas = null; octx = null; } }, 20000);
+    S.settings.aim = false;                    // stop rewriting immediately
+    const soft = ev === 'warn';
+    const ms = soft ? 4000 : 20000;
+    if (!soft) setTimeout(() => { S.settings.esp = false; }, 2000);
+    setTimeout(() => {                         // and come back: a guard frame must not end the session
+      S.guard = '';
+      S.settings.aim = S.prevAim !== false;
+      S.settings.esp = S.prevEsp !== false;
+      if (soft) return;
+      S.cleaned = true;
+    }, ms);
   }
 
   // ============================================================ telemetry bridge (panel contract)
@@ -900,10 +918,17 @@
   post();
 
   // settings from the panel
+  // only an explicit tap on the panel may switch the aimbot off; a stale saved value may not
+  function applySettings(inc) {
+    if (!inc || typeof inc !== 'object') return;
+    const c = Object.assign({}, inc);
+    if (c.aim === false && !c.aimExplicit) delete c.aim;
+    Object.assign(S.settings, c);
+  }
   addEventListener('message', ev => {
     const d = ev.data;
     if (!d || !d.__durniti) return;
-    if (d.type === 'settings') Object.assign(S.settings, d.settings || {});
+    if (d.type === 'settings') applySettings(d.settings);
     if (d.type === 'ping') post();
   });
 
@@ -912,6 +937,8 @@
     S, W, R,
     feed: (obj) => onInbound('42' + JSON.stringify(obj)),
     send: (obj) => onOutbound('42' + JSON.stringify(obj)),
+    applySettings,
+    sendBare: (obj) => onOutbound(JSON.stringify(obj)),
     enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim, verdict, aimPoint,
     _attachCtl: (o) => { ctl = o; },
     _setSock: (o) => { sock = o; },
@@ -943,12 +970,17 @@
   try { Object.assign(S.settings, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
   // one-time migration: older saves carry the gated aimbot + pixel cone that never locked
   S.settings.__v = S.settings.__v || 0;
+  if (S.settings.__v < 12) {                      // the aimbot is the product: it starts on
+    S.settings.aim = true; S.settings.aimFov = Math.max(120, S.settings.aimFov || 90);
+    S.settings.__v = 12; save0();
+  }
   if (S.settings.__v < 7) {
     S.settings.aimOnFire = false; S.settings.aimFov = 90; S.settings.aimSmooth = 0.9;
     S.settings.fireRange = 260; S.settings.fireHold = 300;
     S.settings.noRecoil = true; S.settings.lead = true; S.settings.__v = 7;
   }
-  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} };
+  function save0() { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} }
+  const save = () => { S.settings.__v = 12; save0(); };
   const push = () => { try { window.postMessage({ __durniti: true, type: 'settings', settings: S.settings }, '*'); } catch (e) {} };
 
   const css = document.createElement('style');
@@ -1070,7 +1102,8 @@
   el.querySelectorAll('[data-k]').forEach((row) => {
     const k = row.getAttribute('data-k');
     row.classList.toggle('on', !!S.settings[k]);
-    row.addEventListener('click', () => { S.settings[k] = !S.settings[k]; row.classList.toggle('on', S.settings[k]); save(); push(); }, { passive: true });
+    row.addEventListener('click', () => {
+      S.settings.aimExplicit = true; S.settings[k] = !S.settings[k]; row.classList.toggle('on', S.settings[k]); save(); push(); }, { passive: true });
   });
   el.querySelectorAll('[data-s]').forEach((inp) => {
     const k = inp.getAttribute('data-s');
