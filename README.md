@@ -268,5 +268,5 @@ Nothing here writes to their API, forges proofs, or touches accounts. The mod re
 ## Bookmarklet (one-line inject)
 
 `bookmarklet.txt` = full engine + panel as a single `javascript:` URL (~43 KB).
-Open the game tab first, then run the bookmarklet; reload destroys it, so inject before joining a match.
+Run the bookmarklet **inside a match**: pressing ফ্রি খেলুন navigates the page (play. -> callofdurniti.com) and any bookmarklet injection dies there.
 `bookmarklet.html` is a click-to-copy page. Chrome Android blocks `javascript:` from bookmarks - use the userscript there.
