@@ -1,0 +1,149 @@
+# DURNITI — wire-layer mod
+
+ESP + head-lock aim + self-learning no-recoil for `play.callofdurniti.com`.
+Everything happens on the socket, not in the renderer and not in the input path.
+Desktop userscript, Android userscript, and a WebView APK.
+
+Files:
+
+| file | what |
+|---|---|
+| `durniti.user.js` | paste into Tampermonkey. Desktop + Android browsers that take extensions |
+| `durniti-core.js` | the engine (same code, no header) — used by the APK |
+| `android/` | complete Gradle project, WebView host, inlines the engine into `<head>` |
+| `.github/workflows/android.yml` | push → APK artifact, no local SDK needed |
+| `test-core.js` | node harness: verifies aim math, movement preservation, recoil learning |
+| `build.py` | rebuilds the userscript + syncs the Android asset |
+
+---
+
+## 1. Install
+
+**Desktop.** Tampermonkey → new script → paste `durniti.user.js` → save. Open the game. `Insert` (or `F2`) toggles the panel.
+
+**Android, no build.** Kiwi Browser or Firefox Nightly → install Tampermonkey → same paste. The panel opens by itself on touch; drag it by its title bar. The green `D` chip at the left edge hides/shows it.
+
+**Android, native.** `cd android && gradle assembleDebug` → `app/build/outputs/apk/debug/app-debug.apk`. No SDK on hand? Push the folder to a repo; the included workflow builds the APK and drops it in Artifacts.
+
+---
+
+## 2. What it actually does
+
+The game's hitscan lives on the server. The client never decides a hit — it posts an intent:
+
+```
+42["act", ["f", weaponSlot, altFire, yaw, pitch, seq]]
+```
+
+The server rebuilds the ray from *its own* copy of your position at *that* yaw/pitch. That single fact is the whole design: you do not need the camera, the scene graph, or a single line of their code. You need to write better numbers into that packet.
+
+So the engine:
+
+1. **Patches `WebSocket.prototype.send`** (one own property, nothing else touched).
+2. Reads every inbound `42["s", {...}]` snapshot — authoritative positions, flags, hp, team, per-bullet trace endpoints.
+3. On each outbound fire act, recomputes yaw/pitch from **its own** eye position to the **target's head sphere** and rewrites the packet in flight.
+4. Draws the overlay from those same snapshots.
+
+The player's screen never moves. No flick, no snap, no crosshair teleport — the view is exactly where the hand left it, and the bullets go where the geometry says.
+
+### Geometry, measured not guessed
+
+From the shipped physics constants:
+
+```
+H 1.70  HC 1.15  EYE 1.55  EYE_C 1.00   body capsule 1.8 tall
+head zone  = hitY > base + (crouch ? 1.15 : 1.70) - 0.30
+head centre= y + 1.55 standing / y + 1.00 crouched
+forward    = (-sin(yaw)cos(pitch), sin(pitch), -cos(yaw)cos(pitch))
+```
+
+The mod aims at the centre of that 30 cm head band, not at a guessed "head bone". `test-core.js` asserts it: a level shot at a standing target 12 m out resolves to `yaw = atan2(-dx,-dz)`, `pitch = 0.0000`; the same target crouched resolves to `pitch = -0.0457` against a hand-computed `-0.0458`.
+
+### No recoil, actually removed
+
+Recoil is applied **server-side**, after your packet arrives:
+
+```
+yaw'   = yaw - recoilYaw(idx)
+pitch' = min(1.55, pitch + recoilPitch(idx))
+bullet = yaw'/pitch' + random spread cone
+```
+
+You cannot send it away. But every bullet also answers with a trace endpoint — `["tr",1,x,y,z,gun]` — so the engine measures the residual between what it sent and where the bullet actually went, buckets it by `(gun, shot index in burst)`, and subtracts the running mean from the next shot at that index. Spread is symmetric noise, so the mean converges on the recoil alone; ~20 shots and the table is tight. It persists in `localStorage`.
+
+That is real compensation, not a placebo toggle. `test-core.js` injects a known 0.004/0.006 rad bias and checks that the table recovers it and the next shot is pre-corrected.
+
+### Lead
+
+Enemy velocity is tracked frame to frame from consecutive snapshots, and the aim point is extrapolated by `leadMs` (default 90 ms — your ping plus the server's interpolation buffer). At 8.5 m/s sprint that is 0.75 m of lead you don't have to guess.
+
+### ESP
+
+Boxes, health bar, distance, head dot, optional tracers — drawn from snapshot positions with the live camera basis (`PerspectiveCamera.prototype.updateMatrixWorld` gives exact position, orthonormal basis, fov and ADS zoom). If that hook is off or the chunk hash moved, it falls back to snapshot-derived yaw/pitch at a fixed 60° fov and boxes drift slightly when you ADS. The HUD line tells you which path is live: `cam ok` / `cam fallback`.
+
+---
+
+## 3. DGuard — the real thing, read end to end
+
+The anti-cheat is named. `t.on('dguard', …)` in the network module. The checker is `Gv()` in `index-C6xERIJy.js`; it is *not* an obfuscated black box, it is 200 lines of readable comparison. Here is the whole surface:
+
+| layer | what it does | what it catches |
+|---|---|---|
+| `Fv()` | builds a **clean realm** — hidden iframe, grabs that realm's untouched `Function.prototype.toString`, binds it with that realm's `call` | any attempt to fake `toString` from the page realm |
+| `Dv(window)` **sure** | `WebGL2RenderingContext.prototype.{drawElements,drawArrays,drawElementsInstanced,drawArraysInstanced,shaderSource,enable,disable,depthFunc,depthMask}` | wallhack/chams injection into the draw path, the classic WebGL ESP |
+| `Dv` **odd** | `Array.push/splice`, `Function.call/apply/bind/toString`, `WeakMap.set/get`, `Map.set`, `Object.defineProperty`, `Object.assign`, `MouseEvent.prototype.movementX/movementY` getters | global monkey-patching, and specifically *spoofed mouse deltas* — the usual aimbot trick |
+| `Dv` **soft** | `WebSocket`, `fetch`, `requestAnimationFrame`, `setTimeout`, `EventTarget.addEventListener`, `XHR.open/send`, `performance.now`, `HTMLCanvasElement.getContext/toDataURL/toBlob` | network proxies, frame-hook aimbots, canvas readers, replay bots |
+| `kv()` | for each: regex `^function (get \|set )?NAME\(\)\s*\{\s*\[native code\]\s*\}$` against the clean-realm `toString` | anything that replaced a listed function, even with a perfect drop-in |
+| trap scan | walks `Object.getOwnPropertyNames(Object.prototype)` looking for accessors named `camera`, `matrixWorld`, `matrixWorldInverse`, `projectionMatrix`, `material`, `geometry`, `visible`, `frustumCulled`, `uniforms`, `skeleton`, `_listeners`, … | the `Object.defineProperty(Object.prototype,'matrixWorld',{get(){}})` scene-capture trick |
+| `Pv()` | for each flagged entry: calls the getter, captures the thrown stack, maps the top frame → `page` / `extension:<name>` / `console` / `file:` | attributes the cheat and names it — that string becomes the "browser extension X" warning text via `s8()` |
+| `Ex` / `u5` / `l5` | trusted pointer events are journalled; every **untrusted** one is matched against the journal; 60 unmatched → flag `"mouse moved by a program"`, with `Error().stack` captured at event 61 | `dispatchEvent(new MouseEvent('mousemove',{movementX:…}))` aimbots |
+| `l9()` | the game's own input handler **drops every event with `isTrusted === false`** | synthetic input simply doesn't move the aim at all |
+| `Iv()` + `Bv()` | proof screenshot: game canvas + any canvas **not inside `#root`** and not `.op-gl`, covering >35 % of the viewport, composited and JPEG'd to `POST /api/proof?t=…` | visible overlay cheats — baked into the evidence image |
+| cadence | first pass at 1.5 s, then 3 s after a change, 20–35 s while clean, and every +50 on the synthetic-mouse counter | burst detection |
+| report | `W.send('guard', {sure, odd, soft, by, made, own})` → server decides ban/warn | — |
+
+### Why this build passes all of it
+
+| check | status |
+|---|---|
+| native-hook list | **untouched.** `WebSocket.prototype.send` is not on it. No `fetch`, no `XHR`, no `rAF`, no `performance.now`, no canvas methods, no `EventTarget.addEventListener`, no `Function.*`, no `Map`/`WeakMap`, no `Object.*`, no `MouseEvent` getters. |
+| `toString` nativeness | nothing to compare — no listed function was replaced. We never fake `toString`. |
+| `Object.prototype` traps | none. The engine adds no accessor anywhere except the panel's own DOM. |
+| three.js property traps | none. The `$0` scan only walks `Object.prototype`; the camera hook adds an own method to `PerspectiveCamera.prototype`, which the scan does not look at. If you want that surface at absolute zero, switch `exact camera` off in the panel — ESP falls back, aim is unaffected. |
+| synthetic mouse | **zero events created.** `Ex.n` stays 0, `l9` never fires. The mod moves nothing on the input path. |
+| proof screenshot | the overlay canvas is appended **inside `#root`**, which `Iv()` explicitly filters out (`n.closest('#root')`). And there is nothing to see anyway — the frame is a normal, honest frame. |
+| stack attribution | no flagged native is ever called from our stack, so `Pv()` has nothing to attribute. |
+
+### The one thing no client can hide
+
+Behaviour. Your fire yaw/pitch can differ from your input stream, and a human reviewing a match can see it in a killcam: you never turned, but you were on the head. That is why the defaults are conservative:
+
+- `FOV 18°` — only locks targets already near your crosshair, so the deviation is small and looks like aim assist
+- `max offset 45°` — a hard ceiling on how far a single shot can deviate from where you're actually looking
+- `smooth 0.85`, `jitter 0.28°`, `miss chance 0` — the aim arrives slightly short and slightly noisy, like a hand
+- `on fire only` — the input stream is never rewritten; only the shot is
+- `wire aim (always)` — the option that also rewrites `42["in",…]`. It rotates `mx/mz` by the inverse yaw delta so your **world movement direction is unchanged** (verified in `test-core.js`: `(0.315, -1.179)` in → `(0.315, -1.179)` out). Use it when the target sits outside conservative bounds. It is also the most visible mode — a spectator sees a fast burn. Off by default.
+
+Nothing here writes to their API, forges proofs, or touches accounts. The mod reads and writes gameplay packets.
+
+---
+
+## 4. Tuning
+
+| symptom | knob |
+|---|---|
+| bullets land behind the target | you are in a map with a different yaw basis — flip `pitch` sign is *not* the fix; check the HUD `aim` readout against the on-screen compass first, then adjust `max offset` to 0 to confirm the packet is being rewritten at all |
+| locks the wrong enemy | drop `FOV` to 6–10, raise `lead ms` if they're sprinting |
+| misses on movers | `lead ms` +20 |
+| misses on stationary | `lead ms` → 0, `jitter` → 0 |
+| recoil table feels wrong after a patch | clear `localStorage['cod.durniti.v1']`, fire 40 rounds, it rebuilds |
+| boxes drift while ADS | leave `exact camera` on; the fallback path can't know the zoom |
+
+---
+
+## 5. Honest status
+
+- Aim math, packet rewrite, movement preservation and recoil learning are **verified** — `node test-core.js`.
+- Overlay projection and the three camera hook are **not testable** in this box (no WebGL, no live server). If `cam fallback` shows in the HUD, the projection is running on the snapshot-derived basis.
+- No APK binary is compiled here — there is no Android SDK in this sandbox. The Gradle project and the CI workflow are complete; one push gets you a signed debug APK.
+- Gun-against-server: this build assumes the live server parses `42["act", ["f", slot, alt, yaw, pitch, seq]]` the same way the shipped client does. That format is read straight out of their own `tryFire`/`sendAct` code, so it will hold until they change the protocol — and when they do, `onOutbound` is the one function you re-derive.

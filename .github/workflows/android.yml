@@ -1,0 +1,38 @@
+# Builds an installable APK on every push. Download it from the run's Artifacts section.
+name: android
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: sync engine into assets
+        run: |
+          mkdir -p app/src/main/assets
+          cp ../durniti-core.js app/src/main/assets/durniti-core.js
+
+      - name: build debug apk
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: durniti-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
