@@ -1,34 +1,30 @@
-# DURNITI panel installer (English UI)
-# Usage:  install-panel.bat            -> auto-detects the game folder
-#         install-panel.bat "C:\Users\Tofazzal\AppData\Local\Programs\call-of-durniti"
+# DURNITI panel installer - the hack itself is downloaded from GitHub on every run.
+# Usage:  install-panel.bat                     -> auto-detects the game folder
+#         install-panel.bat "C:\...\call-of-durniti"
 #         or drop "Call of Durniti.exe" onto install-panel.bat
+#
+# GitHub source (main branch):
+#   patched app  : <RAW>/exe-patch/app.asar
+#   panel engine : <RAW>/durniti-panel.js
+# A copy of both sits next to this script and is used only when GitHub is unreachable.
 
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RAW  = 'https://raw.githubusercontent.com/tofazzalhacker3-cloud/Call-Of-Durnini/main'
 function Say($msg, $color = 'Gray') { Write-Host $msg -ForegroundColor $color }
+function KB($n) { '{0:N0} KB' -f ($n / 1KB) }
 
 Say ""
 Say "  DURNITI panel installer" 'Cyan'
-Say "  ----------------------" 'DarkCyan'
+Say "  hack source: github.com/tofazzalhacker3-cloud/Call-Of-Durnini" 'DarkCyan'
+Say ""
 
-# ---------- 1. our files next to this script
-$srcAsar  = Join-Path $here 'app.asar'
-$srcPanel = Join-Path $here 'durniti-panel.js'
-if (-not (Test-Path $srcAsar)) {
-  Say "  ERROR: app.asar is missing next to this script." 'Red'
-  Say "  If you are running this from inside the .zip preview, extract the zip first" 'Yellow'
-  Say "  (right-click the zip -> Extract All), then run install-panel.bat from that folder." 'Yellow'
-  exit 1
-}
-
-# ---------- 2. find the game folder
+# ---------- 1. find the game folder
 $gameDir = $null
 if ($args.Count -ge 1 -and $args[0]) {
   $gameDir = $args[0]
-  if (Test-Path (Join-Path $gameDir 'Call of Durniti.exe')) {
-    # a dragged exe was passed in: use its folder
-    $gameDir = Split-Path -Parent $gameDir
-  }
+  if (Test-Path (Join-Path $gameDir 'Call of Durniti.exe')) { $gameDir = Split-Path -Parent $gameDir }
 }
 if (-not $gameDir) {
   $candidates = @(
@@ -38,80 +34,98 @@ if (-not $gameDir) {
     (Join-Path $env:ProgramFiles 'Call of Durniti'),
     (Join-Path ${env:ProgramFiles(x86)} 'Call of Durniti')
   )
-  foreach ($c in $candidates) {
-    if ($c -and (Test-Path (Join-Path $c 'resources\app.asar'))) { $gameDir = $c; break }
-  }
+  foreach ($c in $candidates) { if ($c -and (Test-Path (Join-Path $c 'resources\app.asar'))) { $gameDir = $c; break } }
 }
 if (-not $gameDir) {
-  Say "  ERROR: could not find the game folder." 'Red'
+  Say "  ERROR: game folder not found." 'Red'
   Say "  Drag 'Call of Durniti.exe' onto install-panel.bat, or run:" 'Yellow'
   Say '    install-panel.bat "C:\Users\<you>\AppData\Local\Programs\call-of-durniti"' 'Yellow'
   exit 1
 }
-
-$res    = Join-Path $gameDir 'resources'
-$target = Join-Path $res 'app.asar'
+$res     = Join-Path $gameDir 'resources'
+$target  = Join-Path $res 'app.asar'
+$panelAt = Join-Path $res 'durniti-panel.js'
 Say "  Game folder : $gameDir"
-Say "  Target file : $target"
-if (-not (Test-Path $target)) {
-  Say "  ERROR: resources\app.asar not found there. Run the game once, close it, try again." 'Red'
-  exit 1
-}
+if (-not (Test-Path $target)) { Say "  ERROR: resources\app.asar missing. Run the game once, close it, try again." 'Red'; exit 1 }
 
-# ---------- 3. the game must not be running, or Windows keeps the file locked
+# ---------- 2. close the game so nothing holds app.asar
+$names = @('Call of Durniti', 'call-of-durniti', 'CallOfDurniti')
 $running = @()
-foreach ($n in @('Call of Durniti', 'call-of-durniti', 'CallOfDurniti')) {
-  $p = Get-Process -Name $n -ErrorAction SilentlyContinue
-  if ($p) { $running += $p }
-}
+foreach ($n in $names) { $p = Get-Process -Name $n -ErrorAction SilentlyContinue; if ($p) { $running += $p } }
 if ($running.Count -gt 0) {
-  Say "  The game is running - closing it so the file can be replaced..." 'Yellow'
+  Say "  Closing the running game..." 'Yellow'
   $running | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch {} }
   Start-Sleep -Seconds 2
-  $still = Get-Process -Name 'Call of Durniti','call-of-durniti','CallOfDurniti' -ErrorAction SilentlyContinue
+  $still = Get-Process -Name $names -ErrorAction SilentlyContinue
   if ($still) { $still | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
 }
 
-# ---------- 4. back up the original once, then copy with retries
-$bak = "$target.orig"
-if (-not (Test-Path $bak)) {
-  try { Copy-Item $target $bak -Force; Say "  Backup saved: app.asar.orig" 'DarkGray' }
-  catch { Say "  WARNING: could not write the backup ($($_.Exception.Message)). Continuing." 'Yellow' }
-}
-
-$copied = $false
-for ($i = 1; $i -le 5; $i++) {
+# ---------- 3. fetch from GitHub, fall back to the local copy
+$tmp = Join-Path $env:TEMP ('durniti_' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+function Fetch($name, $localName, $mustContain) {
+  $url = "$RAW/$localName"
+  $out = Join-Path $tmp (Split-Path -Leaf $localName)
   try {
-    Copy-Item $srcAsar $target -Force
-    $copied = $true
-    break
+    Say "  Downloading $url" 'DarkGray'
+    Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing -TimeoutSec 45
+    $txt = ''
+    try { $txt = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($out)[0..([Math]::Min(8191, (Get-Item $out).Length - 1))]) } catch {}
+    if ($mustContain -and ($txt -notlike "*$mustContain*")) { throw "downloaded file does not look right (no '$mustContain')" }
+    Say "    OK  $(KB (Get-Item $out).Length) from GitHub" 'Green'
+    return $out
   } catch {
-    Say "  Attempt $i failed: $($_.Exception.Message)" 'Yellow'
-    Start-Sleep -Seconds 2
+    Say "    GitHub failed: $($_.Exception.Message)" 'Yellow'
+    $local = Join-Path $here (Split-Path -Leaf $localName)
+    if (Test-Path $local) { Say "    using the copy next to this script" 'Yellow'; return $local }
+    Say "  ERROR: no GitHub and no local copy of $(Split-Path -Leaf $localName)." 'Red'
+    return $null
   }
 }
-if (-not $copied) {
-  Say ""
-  Say "  ERROR: Windows refuses to replace app.asar." 'Red'
-  Say "  Fix: 1) close the game completely (check Task Manager for 'Call of Durniti')," 'Yellow'
-  Say "       2) right-click install-panel.bat -> 'Run as administrator'," 'Yellow'
-  Say "       3) if the game is installed under Program Files, admin rights are required." 'Yellow'
-  exit 1
+
+$panelSrc = Fetch 'durniti-panel.js' 'durniti-panel.js' '__durnitiHook'
+if (-not $panelSrc) { exit 1 }
+
+# already patched before? then only the engine needs refreshing - no locked asar, no risk
+$alreadyPatched = Test-Path $panelAt
+if ($alreadyPatched) {
+  Say "  app.asar is already patched - refreshing the engine only." 'Cyan'
+} else {
+  $asarSrc = Fetch 'app.asar' 'exe-patch/app.asar' 'durniti-panel.js'
+  if (-not $asarSrc) { exit 1 }
+
+  $bak = "$target.orig"
+  if (-not (Test-Path $bak)) {
+    try { Copy-Item $target $bak -Force; Say "  Backup saved: app.asar.orig" 'DarkGray' }
+    catch { Say "  WARNING: backup failed ($($_.Exception.Message)). Continuing." 'Yellow' }
+  }
+
+  $copied = $false
+  for ($i = 1; $i -le 5; $i++) {
+    try { Copy-Item $asarSrc $target -Force; $copied = $true; break }
+    catch { Say "  Attempt $i failed: $($_.Exception.Message)" 'Yellow'; Start-Sleep -Seconds 2 }
+  }
+  if (-not $copied) {
+    Say ""
+    Say "  ERROR: Windows refuses to replace app.asar." 'Red'
+    Say "  1) Task Manager -> end every 'Call of Durniti' process" 'Yellow'
+    Say "  2) right-click install-panel.bat -> Run as administrator" 'Yellow'
+    exit 1
+  }
+  $h1 = (Get-FileHash $asarSrc -Algorithm SHA256).Hash
+  $h2 = (Get-FileHash $target  -Algorithm SHA256).Hash
+  if ($h1 -ne $h2) { Say "  ERROR: the file on disk does not match the download (antivirus?)." 'Red'; exit 1 }
+  Say "  app.asar patched and verified (SHA-256 match)" 'Green'
 }
 
-# ---------- 5. verify what actually landed on disk
-$h1 = (Get-FileHash $srcAsar -Algorithm SHA256).Hash
-$h2 = (Get-FileHash $target  -Algorithm SHA256).Hash
-if ($h1 -ne $h2) {
-  Say "  ERROR: the copy does not match the source (disk or antivirus interfered)." 'Red'
-  exit 1
-}
-Copy-Item $srcPanel (Join-Path $res 'durniti-panel.js') -Force
+# ---------- 4. the engine file the patched main.js prefers over its bundled copy
+Copy-Item $panelSrc $panelAt -Force
+Say "  Panel engine installed: $(KB (Get-Item $panelAt).Length) at $panelAt" 'Green'
 
+Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 Say ""
-Say "  [OK] Panel installed. Start 'Call of Durniti'." 'Green'
-Say "       Left edge shows a small D button - tap it to open the panel." 'Green'
-Say "       AIM is on by default; ESP / no-recoil / sliders are inside." 'DarkGray'
-Say "       To update later: copy a newer durniti-panel.js into $res" 'DarkGray'
-Say "       To undo: run restore-panel.bat" 'DarkGray'
+Say "  [OK] Done - start 'Call of Durniti'." 'Green'
+Say "       Small D button on the left edge opens the panel. AIM is on by default." 'Green'
+Say "       Re-run this file any time to pull the latest engine from GitHub." 'DarkGray'
+Say "       Undo: restore-panel.bat" 'DarkGray'
 Say ""

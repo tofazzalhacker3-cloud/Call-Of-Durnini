@@ -1,37 +1,41 @@
-# DURNITI panel — inside the Windows app
+# DURNITI panel — inside the Windows app (source: GitHub)
+
+The installer **downloads the hack from GitHub on every run**, so you always get the latest build:
+
+| What | Where from |
+|---|---|
+| patched `app.asar` (main.js + engine) | `raw.githubusercontent.com/tofazzalhacker3-cloud/Call-Of-Durnini/main/exe-patch/app.asar` |
+| panel engine | `raw.githubusercontent.com/tofazzalhacker3-cloud/Call-Of-Durnini/main/durniti-panel.js` |
+
+A local copy of both sits next to the .bat and is used **only** if GitHub is unreachable.
 
 ## Files
 
 | File | What it does |
 |---|---|
-| `install-panel.bat` | Runs `install-panel.ps1` (auto-detects the game folder, closes the game, backs up, copies, verifies) |
-| `install-panel.ps1` | The actual installer (English output) |
-| `restore-panel.bat` / `.ps1` | Puts the original `app.asar` back |
-| `app.asar` | Patched app (223 KB) — `main.js` + `durniti-panel.js` |
-| `app.asar.orig` | Untouched original app (162 KB) |
-| `durniti-panel.js` | The engine, as a standalone file (drop-in update) |
+| `install-panel.bat` | double-click; runs `install-panel.ps1` |
+| `install-panel.ps1` | installs / updates from GitHub (English output) |
+| `restore-panel.bat` / `.ps1` | puts the original `app.asar` back |
+| `durniti-panel.js` | offline fallback of the engine |
+| `exe-patch/app.asar` → `app.asar` | offline fallback of the patched app |
 
-## Install
+## Install / update
 
-1. **Extract this zip first** (right-click → Extract All). Running the .bat from inside the zip preview always fails.
-2. Close the game completely — check Task Manager for *Call of Durniti* (leftover Electron processes keep `app.asar` locked).
+1. Extract the zip (never run the .bat from the zip preview).
+2. Close the game (Task Manager → no *Call of Durniti*).
 3. Double-click `install-panel.bat`.
-   - It finds `%LOCALAPPDATA%\Programs\call-of-durniti` automatically.
-   - If it does not, drop `Call of Durniti.exe` onto `install-panel.bat`, or run:
-     `install-panel.bat "C:\Users\Tofazzal\AppData\Local\Programs\call-of-durniti"`
+   - First run: downloads the patched `app.asar`, backs up the original, verifies SHA-256.
+   - Later runs: sees `resources\durniti-panel.js` already there and **only refreshes the engine** — no asar replace, so the "file locked" failure can't come back.
 4. Start the game → small **D** button on the left edge → panel.
 
-## Why "copy failed" happens
-
-Windows keeps `resources\app.asar` open while the app runs, so the replace is refused. The new installer closes the game for you, retries 5 times, then verifies the SHA-256 of what landed on disk. If it still fails:
-
-1. Task Manager → end every *Call of Durniti* / *electron* process.
-2. Right-click `install-panel.bat` → **Run as administrator**.
-3. If the game sits under `Program Files`, admin rights are required.
+Path override:
+```
+install-panel.bat "C:\Users\Tofazzal\AppData\Local\Programs\call-of-durniti"
+```
 
 ## How the injection works
 
-`main.js` gained four lines:
+`main.js` in the patched asar gained four lines:
 
 ```js
 const injectPanel = (wc) => wc.executeJavaScript(PANEL_SRC, true).catch(() => {});
@@ -39,14 +43,15 @@ c.on('dom-ready',       () => injectPanel(c));
 c.on('did-finish-load', () => injectPanel(c));
 ```
 
-So the panel is re-injected on **every** page load. Pressing "ফ্রি খেলুন" navigates the site — a bookmarklet dies there, this does not.
+The panel is re-injected on every page load, so pressing "ফ্রি খেলুন" (which navigates the site) cannot kill it.
+`resources\durniti-panel.js` wins over the copy inside `app.asar`, which is why updates are just one file.
 
-Update later without repacking: copy a newer `durniti-panel.js` into
-`C:\Users\Tofazzal\AppData\Local\Programs\call-of-durniti\resources\` — the loose file wins over the copy inside `app.asar`.
+## If it fails
+
+- **"Windows refuses to replace app.asar"** → game still running, or rights. Task Manager → end *Call of Durniti*, then right-click the .bat → **Run as administrator**.
+- **"GitHub failed"** → it will use the local copy automatically; check your connection if you want the newest build.
+- Undo everything: `restore-panel.bat`.
 
 ## What you should see in the panel
 
 `src wire/ctl` · `en N` · `you pid/rows t…` · `in/act` · verdict (says why it is not locking) · `LOCKED pid X · Nm`.
-`AIM` is on by default.
-
-Undo everything: `restore-panel.bat`.
