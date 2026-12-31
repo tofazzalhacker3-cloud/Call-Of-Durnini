@@ -17,6 +17,35 @@ Files:
 
 ---
 
+## 0. v1.1 — what the phone screenshot exposed
+
+Your run showed `self ?` and `cam fallback` on the HUD. Both were real, both are fixed:
+
+| symptom | cause | fix |
+|---|---|---|
+| `pid ?` — no self, so no eye, so **aim never fired a single rewrite** (`wire 0`) | `guessSelf()` iterated `S.players`, which *never contains your own row* — the resolver's only candidate set excluded the answer. It could also clobber a good pid with `-1` on a one-frame dropout. | Full scored resolver: hello ack, **4-dp aim echo** (the server reflects the exact yaw/pitch you sent in `42["in",…]`), **camera-position match**, motion continuity, instantaneous-velocity signature from `me.vx/vz`. Any single one resolves it. A 3-frame dropout guard means a good pid is never thrown away. |
+| `cam fallback` forever | `hookThree()` ran at `document-start` and asked `performance.getEntriesByType('resource')` for the three chunk — **the page hadn't fetched it yet**, so the array was empty and the hook returned silently. | `PerformanceObserver({buffered:true})` + polling fallback. Also validates the camera against the resolved self eye, so a viewmodel/secondary camera can't win. |
+| boxes floating beside/behind people | projection ran on the stale snapshot echo with a hard-coded 60° fov, and box width was a guessed `0.42 × height`. | projection now prefers the real camera basis (fov + ADS zoom + aspect) and falls back to your **live `in` aim** (30–60 Hz, not the 15 Hz echo). Boxes are built geometrically: feet, head, and capsule half-width projected through the camera. |
+
+### Diagnose it yourself in 5 seconds
+
+Open the panel → **run self-test**. Six lines appear on the HUD for 12 s:
+
+```
+PASS socket tapped (snap 15Hz)
+PASS snapshot parsed (10 players, 0 bots)
+PASS self resolved (pid 42, team 1)
+PASS camera: three (exact)
+PASS target in 18° fov: #37 at 14.2m, off 6.3°
+FAIL recoil table: not learned yet (fire a burst)
+```
+
+`FAIL` tells you exactly which layer is dead — no guessing from a screenshot. The standing HUD shows the same counters live: `fires` (fire packets intercepted), `locks` (rewrites that found a target), `tgts`, `snap`, `cam`.
+
+If `fires` climbs but `locks` stays 0, the interception is fine and the problem is aim selection — widen `FOV deg`, raise `range m`, or check that `self` shows a pid.
+
+---
+
 ## 1. Install
 
 **Desktop.** Tampermonkey → new script → paste `durniti.user.js` → save. Open the game. `Insert` (or `F2`) toggles the panel.
@@ -143,7 +172,7 @@ Nothing here writes to their API, forges proofs, or touches accounts. The mod re
 
 ## 5. Honest status
 
-- Aim math, packet rewrite, movement preservation and recoil learning are **verified** — `node test-core.js`.
+- **21 checks pass** in `node test-core.js` — a full match simulation, not smoke tests: self-pid from the aim echo, self-pid from camera position, self-pid from motion alone (the exact v1.0 regression, at frame 1), head aim standing and crouched, projection on the exact and fallback paths, behind-camera culling, movement preservation, recoil recovery to ±1.5 mrad, and 9 malformed frames that must not throw.
 - Overlay projection and the three camera hook are **not testable** in this box (no WebGL, no live server). If `cam fallback` shows in the HUD, the projection is running on the snapshot-derived basis.
 - No APK binary is compiled here — there is no Android SDK in this sandbox. The Gradle project and the CI workflow are complete; one push gets you a signed debug APK.
 - Gun-against-server: this build assumes the live server parses `42["act", ["f", slot, alt, yaw, pitch, seq]]` the same way the shipped client does. That format is read straight out of their own `tryFire`/`sendAct` code, so it will hold until they change the protocol — and when they do, `onOutbound` is the one function you re-derive.
