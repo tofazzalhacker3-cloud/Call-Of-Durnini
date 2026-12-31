@@ -1,0 +1,199 @@
+// Part 2 app-panel.js (touch panel UI, localStorage persistence)
+// language: JavaScript, file: app-panel.js, world: MAIN (injected by the patched APK)
+// Mobile panel UI for the APK build. Unlike the extension's content.js this runs in the PAGE
+// world (WebView.evaluateJavascript), so it must not use any chrome.* API: settings persist in
+// localStorage and the same window.postMessage protocol feeds page-hook.js.
+// Touch-first: draggable by the header, thumb-sized rows, and quick-action buttons because an
+// Android device has no F1-F5 keys.
+'use strict';
+
+(() => {
+  if (window.__durnitiUi) return;
+  window.__durnitiUi = true;
+
+  const KEY = 'durnitiSettings';
+  const S = {
+    settings: {
+      esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
+      radar: true, tracers: false, teamCheck: true, espTest: true,
+      aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.5,
+      autoFire: true, fireRange: 90, aimOnFire: true, fireHold: 260,
+      infAmmo: false, noReload: false
+    },
+    tele: {}
+  };
+  const UIKEY = 'durnitiUI';
+  try { Object.assign(S.settings, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} };
+  const push = () => { try { window.postMessage({ __durniti: true, type: 'settings', settings: S.settings }, '*'); } catch (e) {} };
+
+  const css = document.createElement('style');
+  css.textContent = `
+#dvp{position:fixed;right:10px;top:calc(10px + env(safe-area-inset-top,0px));width:216px;z-index:2147483646;
+ font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#d8fff0;background:rgba(5,16,11,.93);
+ border:1px solid #1d5b40;border-radius:12px;box-shadow:0 10px 34px rgba(0,0,0,.6);user-select:none;
+ -webkit-user-select:none;touch-action:manipulation}
+#dvp-h{display:flex;align-items:center;gap:7px;padding:9px 10px;border-bottom:1px solid #14402d;cursor:pointer}
+#dvp.min #dvp-h{border-bottom:0}
+#dvp-h b{font-weight:700;letter-spacing:.08em;font-size:11px}
+#dvp-h em{color:#39d98a;font-style:normal;font-weight:700;font-size:10px}
+#dvp-dot{width:8px;height:8px;border-radius:50%;background:#5b6b62;flex:0 0 auto}
+#dvp-dot.on{background:#39d98a;box-shadow:0 0 9px #39d98a}
+#dvp-min{margin-left:auto;color:#7fe0b5;font-size:15px;padding:0 6px}
+#dvp-b{max-height:62vh;overflow:auto;-webkit-overflow-scrolling:touch;padding:8px 10px 10px}
+#dvp.min #dvp-b{display:none}
+#dvp .g{color:#4fb98a;font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;margin:9px 0 5px}
+#dvp .r{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 2px;min-height:34px}
+#dvp .sw{width:38px;height:21px;border-radius:11px;background:#20342a;border:1px solid #2f5a45;position:relative;flex:0 0 auto}
+#dvp .sw:after{content:'';position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#89a99a;transition:transform .14s}
+#dvp .r.on .sw{background:#1c6b45;border-color:#39d98a}
+#dvp .r.on .sw:after{transform:translateX(17px);background:#d8fff0}
+#dvp .st{display:flex;gap:7px;flex-wrap:wrap;color:#8fd9b8;font-size:10px;margin:2px 0 4px}
+#dvp .st b{color:#fff}
+#dvp input[type=range]{width:100%;height:26px;-webkit-appearance:none;background:transparent}
+#dvp input[type=range]::-webkit-slider-runnable-track{height:4px;background:#1b3a2c;border-radius:2px}
+#dvp input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:19px;height:19px;border-radius:50%;background:#39d98a;margin-top:-7px}
+#dvp .q{display:flex;gap:6px;margin-top:9px}
+#dvp .q button{flex:1;min-height:38px;border-radius:9px;border:1px solid #2f5a45;background:#0d271b;color:#d8fff0;font:inherit;font-size:11px}
+#dvp .q button.on{background:#1c6b45;border-color:#39d98a;color:#fff}
+#dvp .n{color:#78b497;font-size:10px;line-height:1.5;margin-top:6px}
+#dvp .w{color:#ffb3ac}
+`;
+  (document.head || document.documentElement).appendChild(css);
+
+  const T = [
+    ['ESP', [['esp', 'ESP overlay'], ['box', 'Boxes'], ['health', 'Health bars'], ['name', 'Names'],
+      ['dist', 'Distance'], ['skeleton', 'Skeleton'], ['radar', 'Radar'], ['teamCheck', 'Hide mates'], ['espTest', 'Self-test tag']]],
+    ['AIMBOT', [['aim', 'Aimbot (head)'], ['aimHead', 'Skull, not chest'], ['autoFire', 'Auto-fire'],
+      ['aimOnFire', 'Lock only while firing']]],
+    ['AMMO', [['infAmmo', 'Pin magazine'], ['noReload', 'No reload']]]
+  ];
+  const SL = [
+    ['headHeight', 'Aim height', 0, 100, 1, (v) => v + '%', (v) => v / 100, (v) => v * 100],
+    ['aimFov', 'FOV px', 40, 500, 5, (v) => v + 'px', (v) => v, (v) => v],
+    ['aimSmooth', 'Snap speed', 5, 100, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
+    ['fireRange', 'Range m', 10, 220, 5, (v) => v + 'm', (v) => v, (v) => v],
+    ['fireHold', 'Hold ms', 60, 900, 20, (v) => v + 'ms', (v) => v, (v) => v]
+  ];
+
+  const el = document.createElement('div');
+  el.id = 'dvp';
+  let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>PANEL v3.3</em><span id="dvp-min">—</span></div>
+   <div id="dvp-b"><div class="st"><span>hook <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span id="dvp-lock">idle</span></div>
+   <div class="st"><span>hp <b id="dvp-hp">—</b></span><span>ammo <b id="dvp-am">—</b></span><span>host <b id="dvp-sa">—</b></span></div>
+   <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>draws <b id="dvp-dr">0</b></span></div>`;
+  for (const [grp, rows] of T) {
+    html += `<div class="g">${grp}</div>`;
+    for (const [k, label] of rows) html += `<div class="r" data-k="${k}"><span>${label}</span><span class="sw"></span></div>`;
+  }
+  html += '<div class="g">TUNE</div>';
+  for (const [k, label, mn, mx, st, fmt] of SL) {
+    const val = Math.round((k === 'headHeight' || k === 'aimSmooth' ? S.settings[k] * 100 : S.settings[k]));
+    html += `<div><span style="color:#9fd9bf">${label} <b id="v-${k}">${fmt(val)}</b></span>
+      <input type="range" data-s="${k}" min="${mn}" max="${mx}" step="${st}" value="${val}"></div>`;
+  }
+  html += `<div class="q"><button data-q="aim">AIM</button><button data-q="esp">ESP</button><button data-q="infAmmo">∞</button></div>
+   <div class="n" id="dvp-note"></div>
+   <div class="n">Aim height 0% = jaw bone, 55% = skull centre (headshot), 100% = crown. Ammo pin is
+     client-side only: if <b>host</b> drops to 0 and kills stop, the server is validating.</div>
+   <div class="n" id="dvp-dev" style="color:#6fc79b;letter-spacing:.04em;border-top:1px solid #14402d;padding-top:7px">Developer: <b style="color:#39d98a">Tofazzal Hossain</b></div>`;
+  el.innerHTML = html;
+  const mount = () => {
+    const top = document.fullscreenElement || document.webkitFullscreenElement;
+    (top || document.body || document.documentElement).appendChild(el);
+  };
+  mount();
+  setInterval(() => { if (!el.isConnected) mount(); }, 600);
+
+  // ---- interactions ----------------------------------------------------------
+  el.querySelectorAll('[data-k]').forEach((row) => {
+    const k = row.getAttribute('data-k');
+    row.classList.toggle('on', !!S.settings[k]);
+    row.addEventListener('click', () => { S.settings[k] = !S.settings[k]; row.classList.toggle('on', S.settings[k]); save(); push(); }, { passive: true });
+  });
+  el.querySelectorAll('[data-s]').forEach((inp) => {
+    const k = inp.getAttribute('data-s');
+    const spec = SL.find((x) => x[0] === k);
+    inp.addEventListener('input', () => {
+      const raw = +inp.value;
+      S.settings[k] = spec[6](raw);
+      const v = el.querySelector('#v-' + k); if (v) v.textContent = spec[5](raw);
+      save(); push();
+    }, { passive: true });
+  });
+  el.querySelectorAll('[data-q]').forEach((b) => {
+    const k = b.getAttribute('data-q');
+    const sync = () => b.classList.toggle('on', !!S.settings[k]);
+    sync();
+    b.addEventListener('click', () => {
+      S.settings[k] = !S.settings[k]; sync(); save(); push();
+      const row = el.querySelector(`[data-k="${k}"]`); if (row) row.classList.toggle('on', S.settings[k]);
+    }, { passive: true });
+    b.__sync = sync;
+  });
+  // The header row is the only toggle: tap it to hide the body, tap it again to bring it back.
+  // (No separate floating button - it used to sit over the fire/ADS controls.)
+  const setMin = (v) => {
+    el.classList.toggle('min', !!v);
+    const g = el.querySelector('#dvp-min'); if (g) g.textContent = v ? '+' : '—';
+    try { localStorage.setItem(UIKEY, JSON.stringify({ min: !!v })); } catch (e) {}
+  };
+  const isMin = () => el.classList.contains('min');
+  let lastDragAt = 0;
+  el.querySelector('#dvp-h').addEventListener('click', () => {
+    if (Date.now() - lastDragAt < 350) return;      // this was a drag, not a tap
+    setMin(!isMin());
+  });
+  try { const u = JSON.parse(localStorage.getItem(UIKEY) || '{}'); if (u && u.min) setMin(true); } catch (e) {}
+
+  // drag by header — touch and mouse
+  const head = el.querySelector('#dvp-h');
+  let drag = null;
+  let moved = 0;
+  const down = (x, y) => { const r = el.getBoundingClientRect(); drag = { dx: x - r.left, dy: y - r.top, ox: x, oy: y }; moved = 0; };
+  const end = () => { if (drag && moved >= 9) lastDragAt = Date.now(); drag = null; };
+  const move = (x, y) => {
+    if (!drag) return;
+    moved = Math.max(moved, Math.hypot(x - drag.ox, y - drag.oy));
+    el.style.left = Math.max(0, Math.min(innerWidth - 90, x - drag.dx)) + 'px';
+    el.style.top = Math.max(0, Math.min(innerHeight - 46, y - drag.dy)) + 'px';
+    el.style.right = 'auto';
+  };
+  head.addEventListener('touchstart', (e) => { const t = e.touches[0]; down(t.clientX, t.clientY); }, { passive: true });
+  head.addEventListener('touchmove', (e) => { const t = e.touches[0]; move(t.clientX, t.clientY); }, { passive: true });
+  head.addEventListener('touchend', end, { passive: true });
+  head.addEventListener('touchcancel', end, { passive: true });
+  head.addEventListener('mousedown', (e) => down(e.clientX, e.clientY));
+  addEventListener('mousemove', (e) => move(e.clientX, e.clientY));
+  addEventListener('mouseup', end);
+
+  // ---- telemetry from page-hook.js ------------------------------------------
+  addEventListener('durniti-telemetry', (e) => {
+    const d = e.detail || {};
+    S.tele = d;
+    const t = (id, v) => { const n = el.querySelector('#' + id); if (n) n.textContent = v; };
+    const dot = el.querySelector('#dvp-dot'); dot.className = d.snapReady ? 'on' : '';
+    t('dvp-src', d.source || (d.snapReady ? 'ok' : 'waiting'));
+    t('dvp-en', d.enemies || 0);
+    t('dvp-hp', Number.isFinite(d.hp) ? Math.round(d.hp) : '—');
+    t('dvp-am', Number.isFinite(d.ammo) ? d.ammo : '—');
+    t('dvp-sa', Number.isFinite(d.serverAmmo) ? d.serverAmmo : '—');
+    t('dvp-sh', d.shots || 0);
+    t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
+    t('dvp-dr', d.draws || 0);
+    const lk = el.querySelector('#dvp-lock');
+    lk.textContent = !S.settings.aim ? 'aim off' : (d.locked ? 'LOCKED' : (S.settings.aimOnFire ? 'fire to arm' : 'no target'));
+    lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';
+    el.querySelectorAll('[data-q]').forEach((b) => b.__sync && b.__sync());
+    const note = el.querySelector('#dvp-note');
+    if (!d.snapReady) note.innerHTML = 'Waiting for the match — hook scans every 0.4s once a round is running.';
+    else if (!d.overlayOn) note.innerHTML = '<span class="w">Overlay detached from the DOM — the game replaced it.</span>';
+    else if (!d.draws) note.innerHTML = '<span class="w">Overlay attached but nothing drawn — ESP off or no live enemies.</span>';
+    else note.innerHTML = '';
+  });
+
+  push();
+  setInterval(push, 4000);            // survive a page reload that re-created the hook
+  setInterval(() => window.postMessage({ __durniti: true, type: 'ping' }, '*'), 3000);
+})();
+
