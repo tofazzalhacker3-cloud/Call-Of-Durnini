@@ -90,6 +90,8 @@
 #dvp .made{margin-top:5px;font-size:10px;color:#5f8d7b;border:0;padding:0}
 #dvp .made b{color:#39d98a}
 #dvp-note{font-size:10.5px;color:#7fae9b;margin-top:6px}
+#dvp-diag{font-size:10px;color:#8be3ba;background:rgba(57,217,138,.08);border:1px solid rgba(57,217,138,.14);
+ border-radius:9px;padding:5px 8px;margin-top:8px;letter-spacing:.02em}
 #dvp-note .w{color:#ffb3ac}
 #dvp-fab{position:fixed;left:10px;top:44%;width:68px;height:68px;border-radius:20px;z-index:2147483645;
  display:flex;align-items:center;justify-content:center;
@@ -152,7 +154,8 @@
        <div class="pill"><s>Health</s><b id="dvp-hp">—</b></div>
        <div class="pill"><s>Ammo</s><b id="dvp-am">—</b></div>
      </div>
-     <div id="dvp-verdict">connecting…</div>`;
+     <div id="dvp-verdict">connecting…</div>
+     <div id="dvp-diag">aim engine warming up…</div>`;
   for (const [grp, rows] of T) {
     html += `<div class="g">${grp}</div>`;
     for (const [k, label, hint] of rows) {
@@ -304,6 +307,13 @@
     t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
     t('dvp-ia', (d.inSeen || 0) + '/' + (d.actSeen || 0));
     t('dvp-verdict', d.verdict || '');
+    const diag = el.querySelector('#dvp-diag');
+    if (diag) {
+      const seen = d.fireSeen || 0, rew = d.fireRewritten || 0, cam = d.camLock || 0, hit = d.hits || 0;
+      diag.textContent = 'shots ' + rew + '/' + seen + ' onto the head · pulled ' + (d.aimDelta || 0) + '°'
+        + ' · view ' + (cam ? 'locked' : 'free') + ' · hits ' + hit;
+      diag.style.color = rew && !hit ? '#ffd23f' : '#8be3ba';
+    }
     const lk = el.querySelector('#dvp-lock');
     lk.textContent = d.locked ? 'LOCKED' : (d.reason || 'no target');
     lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';

@@ -35,7 +35,8 @@
     },
     stats: {
       frames: 0, draws: 0, enemies: 0, hits: 0, heads: 0, shots: 0, locks: 0, comp: 0,
-      hp: null, mhp: null, ammo: null, serverAmmo: null
+      hp: null, mhp: null, ammo: null, serverAmmo: null,
+      fireSeen: 0, fireRewritten: 0, camLock: 0
     },
     source: '', snapReady: false, camReady: false, overlayOn: false,
     lastTouch: 0, taps: [], cleaned: false, guard: '', disarmedAt: 0, patched: 1,
@@ -293,6 +294,7 @@
     else if (arr[0] === 'act' && arr[1] && typeof arr[1] === 'object' && !Array.isArray(arr[1]) && arr[1].k === 'f') act = arr[1].a;
     if (Array.isArray(act)) {
       S.stats.shots++;
+      S.stats.fireSeen++;
       if (act.length >= 5) S.fireTpl = act.slice();
       const gun = act[1] | 0;
       S.weaponSlot = gun;
@@ -307,8 +309,16 @@
       let moved = false, pid = null, head = false;
       S.fireSrc = 'act';
       if (S.settings.aim) {
-        const aim = aimFor(yaw, pitch, S.shotIdx, true);     // a shot is always a hard lock
-        if (aim) { yaw = aim.yaw; pitch = aim.pitch; pid = aim.pid; head = aim.head; moved = true; S.stats.locks++; S.targets.set(pid, t); }
+        // a shot is a hard lock with a wide cone: the moment the trigger is pulled the bullet goes
+        // to the nearest skull in front, even when the crosshair is a few degrees off it
+        const aim = aimFor(yaw, pitch, S.shotIdx, true, Math.max(55, S.settings.aimFov));
+        if (aim) {
+          S.aimDelta = Math.round(Math.abs(wrapPi(aim.yaw - yaw)) * R2D * 10) / 10;
+          yaw = aim.yaw; pitch = aim.pitch; pid = aim.pid; head = aim.head; moved = true;
+          S.stats.locks++; S.stats.fireRewritten++; S.targets.set(pid, t);
+          S.lockPid = pid;
+          syncAim(aim.yaw, aim.pitch, t);
+        }
       }
       const rc = recoilOf(gun, S.shotIdx);
       if (rc.y || rc.p) {
@@ -346,6 +356,7 @@
       const orig = base.prototype.updateMatrixWorld;
       if (typeof orig !== 'function' || orig.__durniti) return;
       const wrapped = function (force) {
+        try { if (this.isPerspectiveCamera) camLock(this); } catch (e) {}
         const r = orig.call(this, force);
         try {
           if (this.isPerspectiveCamera) {
@@ -546,7 +557,7 @@
   // The cone is measured in DEGREES between the player's own aim and the target, taken straight from
   // the wire. It cannot go blind when the three.js hook or the projection is off - which is exactly
   // how an aimbot ends up "not locking" on a device where the camera hook never installed.
-  function aimFor(baseYaw, basePitch, idx, hard) {
+  function aimFor(baseYaw, basePitch, idx, hard, coneDeg) {
     if (!S.settings.aim || S.guard) { S.reason = S.guard ? 'guard' : 'aim off'; return null; }
     const t = nowMs();
     const eye = eyePos();
@@ -555,7 +566,8 @@
     if (!list.length) { S.reason = 'no targets'; S.stick.pid = null; return null; }
 
     // the aim direction is a unit vector, so the cone test needs no acos: one dot product per body
-    const fovCos = Math.cos(clamp(S.settings.aimFov, 5, 180) * D2R);
+    const fovDeg = clamp(Number.isFinite(coneDeg) ? Math.max(coneDeg, S.settings.aimFov) : S.settings.aimFov, 5, 180);
+    const fovCos = Math.cos(fovDeg * D2R);
     const cyaw = Math.cos(basePitch);
     const fx = -Math.sin(baseYaw) * cyaw, fy = Math.sin(basePitch), fz = -Math.cos(baseYaw) * cyaw;
     const stickPid = S.stick.until > t ? S.stick.pid : null;
@@ -601,7 +613,7 @@
 
     if (!best) {
       S.stick.pid = null;
-      S.reason = inFov === 0 ? 'out of fov (' + S.settings.aimFov + '°)' : 'out of range';
+      S.reason = inFov === 0 ? 'out of fov (' + Math.round(fovDeg) + '°)' : 'out of range';
       return null;
     }
 
@@ -621,6 +633,7 @@
     S.reason = 'locked';
     S.lastAimPid = best.e.pid; S.lastAimAt = t;
     S.stick.pid = best.e.pid; S.stick.until = t + 450;
+    S.lockPid = best.e.pid;
     return {
       yaw: baseYaw + dYaw * k,
       pitch: clamp(basePitch + dPitch * k, -1.54, 1.54),
@@ -742,8 +755,11 @@
     if (!a) return;
     c.yaw = a.yaw;
     c.pitch = clamp(a.pitch, -1.54, 1.54);
+    // the game derives eyeYaw/eyePitch (what it puts on the wire) from yaw/pitch + recoil climb, so
+    // these two writes are all the aim it needs; lookYaw/lookPitch stay in step for its smoothing
     if (typeof c.lookYaw === 'number') c.lookYaw = c.yaw;
     if (typeof c.lookPitch === 'number') c.lookPitch = c.pitch;
+    syncAim(c.yaw, c.pitch, t);
     S.stats.ctlAim = (S.stats.ctlAim || 0) + 1;
     S.viaCtl = true;
   }
@@ -895,6 +911,27 @@
     try { nativeSend.call(sock, f); } catch (e) { try { sock.send(f); } catch (e2) {} }
   }
 
+  // ============================================================ camera lock
+  // The packet is what the server shoots with, but the player has to SEE the lock too. The game
+  // rewrites the camera rotation from its own yaw/pitch every frame, so writing yaw/pitch into its
+  // controller is the clean way - and when that object cannot be found, the rotation is forced onto
+  // the camera itself, right before three.js builds the matrices for the draw.
+  function syncAim(yaw, pitch, t) {
+    S.lockAim = { yaw, pitch, pid: S.lockPid || null, at: t || nowMs() };
+  }
+  function camLock(cam) {
+    const a = S.lockAim;
+    if (!a || S.guard || !S.settings.aim || !cam || !cam.rotation) return;
+    const t = nowMs();
+    if (t - a.at > 260) return;                       // nothing fresh: let the game drive again
+    const fresh = R.cams.get(cam);
+    if (!fresh || t - fresh.at > 600) return;          // only the camera actually being rendered
+    try {
+      cam.rotation.set(clamp(a.pitch, -1.54, 1.54), a.yaw, cam.rotation.z || 0, 'YXZ');
+      S.stats.camLock++;
+    } catch (e) {}
+  }
+
   // ============================================================ frame loop
   function loop() {
     try { applyCtlAim(nowMs()); } catch (e) {}
@@ -949,6 +986,7 @@
     const e = list[0];
     const d = Math.hypot(e.x - S.eye[0], e.z - S.eye[2]);
     if (d > S.settings.fireRange) return 'শত্রু ' + Math.round(d) + 'm — Range বাড়াও (' + S.settings.fireRange + 'm)';
+    if (S.aimDelta) return 'LOCK · pid ' + (S.lastAimPid == null ? e.pid : S.lastAimPid) + ' · ' + Math.round(d) + 'm · Δ' + S.aimDelta + '° · hits ' + (S.stats.hits || 0);
     if (S.settings.autoKill && S.akOn) return 'AUTO KILL · pid ' + (S.lastShot && S.lastShot.pid != null ? S.lastShot.pid : e.pid) + ' · ' + Math.round(d) + 'm · ' + (S.akShots || 0) + ' shots';
     if (S.settings.autoKill && S.akWhy && S.akWhy.indexOf('mag') === 0) return S.akWhy;
     if (!S.inSeen && !S.actSeen) return 'ইনপুট ফ্রেম নেই — নিজে পাঠাচ্ছে (inj ' + (S.stats.inject || 0) + ')';
@@ -971,7 +1009,9 @@
         you: W.you, rows: W.rows.size, side: mySide(), mates: W.mates.size,
         inSeen: S.inSeen || 0, actSeen: S.actSeen || 0, verdict: verdict(),
         autoKill: !!S.settings.autoKill, akOn: !!S.akOn, akShots: S.akShots || 0, akWhy: S.akWhy || '',
-        locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0
+        locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0,
+        fireSeen: st.fireSeen || 0, fireRewritten: st.fireRewritten || 0, camLock: st.camLock || 0,
+        aimDelta: S.aimDelta || 0, ctlFound: !!ctl, hits: st.hits || 0, heads: st.heads || 0
       } }));
       const vb = viewBasis();
       const me = W.you >= 0 ? W.rows.get(W.you) : null;
@@ -1009,7 +1049,7 @@
     enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim, verdict, aimPoint,
     _attachCtl: (o) => { ctl = o; },
     _setSock: (o) => { sock = o; },
-    keepAlive, autoKillStep,
+    keepAlive, autoKillStep, camLock, syncAim,
     get ctl() { return ctl; }
   };
 })();
