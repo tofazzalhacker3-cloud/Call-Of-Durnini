@@ -10,8 +10,8 @@
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
       radar: true, tracers: false, teamCheck: true,
-      aim: false, aimHead: true, headHeight: 0.55, aimFov: 70, aimSmooth: 0.9,
-      autoFire: true, fireRange: 90, aimOnFire: false, fireHold: 260,
+      aim: false, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
+      autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
       infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
     tele: {}
@@ -20,9 +20,10 @@
   try { Object.assign(S.settings, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
   // one-time migration: older saves carry the gated aimbot + pixel cone that never locked
   S.settings.__v = S.settings.__v || 0;
-  if (S.settings.__v < 6) {
-    S.settings.aimOnFire = false; S.settings.aimFov = 70; S.settings.aimSmooth = 0.9;
-    S.settings.noRecoil = true; S.settings.lead = true; S.settings.__v = 6;
+  if (S.settings.__v < 7) {
+    S.settings.aimOnFire = false; S.settings.aimFov = 90; S.settings.aimSmooth = 0.9;
+    S.settings.fireRange = 260; S.settings.fireHold = 300;
+    S.settings.noRecoil = true; S.settings.lead = true; S.settings.__v = 7;
   }
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} };
   const push = () => { try { window.postMessage({ __durniti: true, type: 'settings', settings: S.settings }, '*'); } catch (e) {} };
@@ -71,8 +72,7 @@
   const T = [
     ['ESP', [['esp', 'ESP overlay'], ['box', 'Boxes'], ['health', 'Health bars'], ['name', 'Names'],
       ['dist', 'Distance'], ['skeleton', 'Skeleton'], ['radar', 'Radar'], ['teamCheck', 'Hide mates']]],
-    ['AIMBOT', [['aim', 'Aimbot (head)'], ['aimHead', 'Skull, not chest'], ['autoFire', 'Auto-fire'],
-      ['aimOnFire', 'Lock only while firing']]],
+    ['AIMBOT', [['aim', 'Aimbot + aimlock'], ['aimHead', 'Skull, not chest']]],
     ['RECOIL', [['noRecoil', 'No recoil'], ['lead', 'Lead moving targets']]],
     ['AMMO', [['infAmmo', 'Pin magazine'], ['noReload', 'No reload']]]
   ];
@@ -80,8 +80,8 @@
     ['headHeight', 'Aim height', 0, 100, 1, (v) => v + '%', (v) => v / 100, (v) => v * 100],
     ['aimFov', 'Aim FOV °', 5, 180, 5, (v) => v + '°', (v) => v, (v) => v],
     ['aimSmooth', 'Snap speed', 5, 100, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
-    ['fireRange', 'Range m', 10, 220, 5, (v) => v + 'm', (v) => v, (v) => v],
-    ['fireHold', 'Hold ms', 60, 900, 20, (v) => v + 'ms', (v) => v, (v) => v]
+    ['fireRange', 'Range m', 20, 500, 10, (v) => v + 'm', (v) => v, (v) => v],
+    ['fireHold', 'Lock hold ms', 80, 900, 20, (v) => v + 'ms', (v) => v, (v) => v]
   ];
 
   const el = document.createElement('div');

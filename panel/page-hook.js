@@ -28,9 +28,9 @@
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
       radar: true, tracers: false, teamCheck: true,
-      aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.9,
-      autoFire: true, fireRange: 90, aimOnFire: true, fireHold: 260,
-      infAmmo: false, noReload: false, noRecoil: true, lead: true, __v: 6
+      aim: false, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
+      autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
+      infAmmo: false, noReload: false, noRecoil: true, lead: true, __v: 7
     },
     stats: {
       frames: 0, draws: 0, enemies: 0, hits: 0, heads: 0, shots: 0, locks: 0, comp: 0,
@@ -40,7 +40,7 @@
     lastTouch: 0, taps: [], cleaned: false, guard: '', disarmedAt: 0, patched: 1,
     recoil: {}, lastShot: null, shotIdx: 0, lastGun: -1, lastShotAt: 0,
     compP: 0, compY: 0, compHold: 0,
-    lastAs: null, lastAm: null, fireSrc: 'none', reason: 'aim off', teamGuess: false,
+    lastAs: null, lastAm: null, fireSrc: 'none', reason: 'aim off', teamGuess: false, eye: [0, 1.55, 0],
     targets: new Map()          // pid -> last time we locked it (for hit inference)
   };
 
@@ -218,16 +218,13 @@
       if (!Number.isFinite(yaw) || !Number.isFinite(pitch) || S.guard) return str;
       // the view is snapped while the trigger is down (so the crosshair really moves), and the
       // accumulated recoil is subtracted from every input until it decays - that is "no recoil".
-      const firing = nowMs() - S.lastShotAt < Math.max(140, S.settings.fireHold);
-      // if the build never sends a fire packet we can read, "only while firing" would mean never:
-      // in that case the lock is continuous, because the input stream *is* the trigger.
-      const noFireSignal = S.fireSrc === 'none';
-      const wantAim = S.settings.aim && (!S.settings.aimOnFire || firing || noFireSignal);
+      const firing = nowMs() - S.lastShotAt < Math.max(160, S.settings.fireHold);
+      const wantAim = S.settings.aim;          // one switch: the lock lives inside the aimbot
       const wantComp = S.settings.noRecoil && S.compHold > 0;
       if (!wantAim && !wantComp) return str;
       let ny = yaw, np = pitch, did = false;
       if (wantAim) {
-        const aim = aimFor(yaw, pitch, S.shotIdx);
+        const aim = aimFor(yaw, pitch, S.shotIdx, firing);
         if (aim) { ny = aim.yaw; np = aim.pitch; did = true; }
       }
       if (wantComp) {
@@ -246,8 +243,12 @@
       return '42' + JSON.stringify(arr);
     }
 
-    if (arr[0] === 'act' && Array.isArray(arr[1]) && arr[1][0] === 'f') {
-      const act = arr[1];
+    // fire can arrive as ["act",["f",...]] (the documented shape), ["act",{k:"f",...}] or ["f",...].
+    let act = null;
+    if (arr[0] === 'act' && Array.isArray(arr[1]) && arr[1][0] === 'f') act = arr[1];
+    else if (arr[0] === 'f' && Array.isArray(arr[1])) act = arr[1];
+    else if (arr[0] === 'act' && arr[1] && typeof arr[1] === 'object' && !Array.isArray(arr[1]) && arr[1].k === 'f') act = arr[1].a;
+    if (Array.isArray(act)) {
       S.stats.shots++;
       const gun = act[1] | 0;
       let yaw = +act[3], pitch = +act[4];
@@ -261,7 +262,7 @@
       let moved = false, pid = null, head = false;
       S.fireSrc = 'act';
       if (S.settings.aim) {
-        const aim = aimFor(yaw, pitch, S.shotIdx);
+        const aim = aimFor(yaw, pitch, S.shotIdx, true);     // a shot is always a hard lock
         if (aim) { yaw = aim.yaw; pitch = aim.pitch; pid = aim.pid; head = aim.head; moved = true; S.stats.locks++; S.targets.set(pid, t); }
       }
       const rc = recoilOf(gun, S.shotIdx);
@@ -375,9 +376,9 @@
 
   function eyePos() {
     const me = W.you >= 0 ? W.rows.get(W.you) : null;
-    if (me) return [me.x, me.y + ((me.flags & FLAG.CROUCH) ? 1.00 : 1.55), me.z];
-    const vb = viewBasis();
-    return vb.pos;
+    const p = me ? [me.x, me.y + ((me.flags & FLAG.CROUCH) ? 1.00 : 1.55), me.z] : viewBasis().pos;
+    S.eye = p;
+    return p;
   }
 
   // ============================================================ skeleton + targets
@@ -412,6 +413,7 @@
     for (const row of W.rows.values()) {
       if (row.pid === W.you) continue;
       if (row.flags & FLAG.DEAD) continue;
+      if (Math.hypot(row.x - S.eye[0], row.z - S.eye[2]) < 2.2) continue;   // never lock our own body
       const rig = rigFor(row);
       const ap = aimPoint(row, rig);
       const obj = {
@@ -435,7 +437,7 @@
   // The cone is measured in DEGREES between the player's own aim and the target, taken straight from
   // the wire. It cannot go blind when the three.js hook or the projection is off - which is exactly
   // how an aimbot ends up "not locking" on a device where the camera hook never installed.
-  function aimFor(baseYaw, basePitch, idx) {
+  function aimFor(baseYaw, basePitch, idx, hard) {
     if (!S.settings.aim || S.guard) { S.reason = S.guard ? 'guard' : 'aim off'; return null; }
     const eye = eyePos();
     const list = enemies();
@@ -459,7 +461,8 @@
     S.reason = 'locked';
     const dx = best.tx - eye[0], dy = best.e.hy - eye[1], dz = best.tz - eye[2];
     const wantYaw = Math.atan2(-dx, -dz), wantPitch = Math.atan2(dy, Math.hypot(dx, dz));
-    const k = clamp(S.settings.aimSmooth, 0.05, 1);
+    // the aimlock lives inside the aimbot: it follows while idle and snaps the moment you fire
+    const k = hard ? 1 : clamp(S.settings.aimSmooth, 0.05, 1);
     const yaw = baseYaw + wrapPi(wantYaw - baseYaw) * k;
     const pitch = clamp(basePitch + (wantPitch - basePitch) * k, -1.54, 1.54);
     return { yaw, pitch, eye, pid: best.e.pid, head: S.settings.aimHead && best.e.bone, dist: best.d, off: best.off };
