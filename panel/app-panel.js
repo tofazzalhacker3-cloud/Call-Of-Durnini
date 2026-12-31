@@ -9,8 +9,8 @@
   const S = {
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
-      radar: true, tracers: false, teamCheck: true, espTest: false,
-      aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.5,
+      radar: true, tracers: false, teamCheck: true,
+      aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.9,
       autoFire: true, fireRange: 90, aimOnFire: true, fireHold: 260,
       infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
@@ -52,12 +52,19 @@
 #dvp .q button.on{background:#1c6b45;border-color:#39d98a;color:#fff}
 #dvp .n{color:#78b497;font-size:10px;line-height:1.5;margin-top:6px}
 #dvp .w{color:#ffb3ac}
+#dvp-fab{position:fixed;left:8px;top:44%;width:42px;height:42px;border-radius:50%;z-index:2147483645;
+ display:flex;align-items:center;justify-content:center;font:700 15px/1 ui-monospace,monospace;color:#c9ffe6;
+ background:rgba(5,16,11,.88);border:1px solid #1d5b40;box-shadow:0 6px 18px rgba(0,0,0,.55);
+ user-select:none;-webkit-user-select:none;touch-action:none}
+#dvp-fab.on{border-color:#39d98a;color:#fff;box-shadow:0 0 14px rgba(57,217,138,.45)}
+#dvp-fab i{position:absolute;right:3px;top:3px;width:8px;height:8px;border-radius:50%;background:#5b6b62}
+#dvp-fab.on i{background:#39d98a;box-shadow:0 0 8px #39d98a}
 `;
   (document.head || document.documentElement).appendChild(css);
 
   const T = [
     ['ESP', [['esp', 'ESP overlay'], ['box', 'Boxes'], ['health', 'Health bars'], ['name', 'Names'],
-      ['dist', 'Distance'], ['skeleton', 'Skeleton'], ['radar', 'Radar'], ['teamCheck', 'Hide mates'], ['espTest', 'Self-test tag']]],
+      ['dist', 'Distance'], ['skeleton', 'Skeleton'], ['radar', 'Radar'], ['teamCheck', 'Hide mates']]],
     ['AIMBOT', [['aim', 'Aimbot (head)'], ['aimHead', 'Skull, not chest'], ['autoFire', 'Auto-fire'],
       ['aimOnFire', 'Lock only while firing']]],
     ['RECOIL', [['noRecoil', 'No recoil'], ['lead', 'Lead moving targets']]],
@@ -93,9 +100,39 @@
      client-side only: if <b>host</b> drops to 0 and kills stop, the server is validating.</div>
    <div class="n" id="dvp-dev" style="color:#6fc79b;letter-spacing:.04em;border-top:1px solid #14402d;padding-top:7px">Developer: <b style="color:#39d98a">Tofazzal Hossain</b></div>`;
   el.innerHTML = html;
+  // ---- floating button (drag it anywhere, tap to open the panel) --------------
+  const fab = document.createElement('div');
+  fab.id = 'dvp-fab';
+  fab.innerHTML = 'D<i></i>';
+  fab.style.display = 'none';
+  {
+    let dragging = false, dx = 0, dy = 0, moved = 0;
+    const clampTo = (v, max) => Math.max(0, Math.min(max, v));
+    fab.addEventListener('pointerdown', (e) => {
+      dragging = true; moved = 0;
+      const r = fab.getBoundingClientRect();
+      dx = e.clientX - r.left; dy = e.clientY - r.top;
+      try { fab.setPointerCapture(e.pointerId); } catch (err) {}
+      e.stopPropagation();
+    }, { passive: true });
+    fab.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      moved += Math.abs(e.movementX || 0) + Math.abs(e.movementY || 0);
+      const l = clampTo(e.clientX - dx, innerWidth - 44), t = clampTo(e.clientY - dy, innerHeight - 44);
+      fab.style.left = l + 'px'; fab.style.top = t + 'px';
+    }, { passive: true });
+    fab.addEventListener('pointerup', (e) => {
+      dragging = false;
+      try { const u = JSON.parse(localStorage.getItem(UIKEY) || '{}'); u.fx = fab.style.left; u.fy = fab.style.top; localStorage.setItem(UIKEY, JSON.stringify(u)); } catch (err) {}
+      if (moved < 6) { e.preventDefault(); setMin(false); }
+    }, { passive: false });
+  }
+
   const mount = () => {
     const top = document.fullscreenElement || document.webkitFullscreenElement;
-    (top || document.body || document.documentElement).appendChild(el);
+    const p = top || document.body || document.documentElement;
+    p.appendChild(el);
+    if (fab && !fab.isConnected) p.appendChild(fab);
   };
   mount();
   setInterval(() => { if (!el.isConnected) mount(); }, 600);
@@ -126,12 +163,13 @@
     }, { passive: true });
     b.__sync = sync;
   });
-  // The header row is the only toggle: tap it to hide the body, tap it again to bring it back.
-  // (No separate floating button - it used to sit over the fire/ADS controls.)
+  // tap the header to close the panel and leave the floating D button; drag the header to move it.
   const setMin = (v) => {
     el.classList.toggle('min', !!v);
+    el.style.display = v ? 'none' : '';
+    if (fab) fab.style.display = v ? 'flex' : 'none';
     const g = el.querySelector('#dvp-min'); if (g) g.textContent = v ? '+' : '—';
-    try { localStorage.setItem(UIKEY, JSON.stringify({ min: !!v })); } catch (e) {}
+    try { const u = JSON.parse(localStorage.getItem(UIKEY) || '{}'); u.min = !!v; localStorage.setItem(UIKEY, JSON.stringify(u)); } catch (e) {}
   };
   const isMin = () => el.classList.contains('min');
   let lastDragAt = 0;
@@ -139,14 +177,27 @@
     if (Date.now() - lastDragAt < 350) return;      // this was a drag, not a tap
     setMin(!isMin());
   });
-  try { const u = JSON.parse(localStorage.getItem(UIKEY) || '{}'); if (u && u.min) setMin(true); } catch (e) {}
+  try {
+    const u = JSON.parse(localStorage.getItem(UIKEY) || '{}');
+    if (u.fx) fab.style.left = u.fx;
+    if (u.fy) fab.style.top = u.fy;
+    if (u.px) { el.style.right = 'auto'; el.style.left = u.px; }
+    if (u.py) el.style.top = u.py;
+    setMin(!!u.min);
+  } catch (e) { setMin(true); }
 
   // drag by header — touch and mouse
   const head = el.querySelector('#dvp-h');
   let drag = null;
   let moved = 0;
   const down = (x, y) => { const r = el.getBoundingClientRect(); drag = { dx: x - r.left, dy: y - r.top, ox: x, oy: y }; moved = 0; };
-  const end = () => { if (drag && moved >= 9) lastDragAt = Date.now(); drag = null; };
+  const end = () => {
+    if (drag && moved >= 9) {
+      lastDragAt = Date.now();
+      try { const u = JSON.parse(localStorage.getItem(UIKEY) || '{}'); u.px = el.style.left; u.py = el.style.top; localStorage.setItem(UIKEY, JSON.stringify(u)); } catch (e) {}
+    }
+    drag = null;
+  };
   const move = (x, y) => {
     if (!drag) return;
     moved = Math.max(moved, Math.hypot(x - drag.ox, y - drag.oy));
@@ -168,6 +219,7 @@
     S.tele = d;
     const t = (id, v) => { const n = el.querySelector('#' + id); if (n) n.textContent = v; };
     const dot = el.querySelector('#dvp-dot'); dot.className = d.snapReady ? 'on' : '';
+    if (fab) fab.classList.toggle('on', !!d.snapReady && (d.enemies || 0) >= 0);
     t('dvp-src', d.source || (d.snapReady ? 'ok' : 'waiting'));
     t('dvp-en', d.enemies || 0);
     t('dvp-hp', Number.isFinite(d.hp) ? Math.round(d.hp) : '—');

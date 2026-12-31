@@ -22,8 +22,8 @@
   const S = {
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
-      radar: true, tracers: false, teamCheck: true, espTest: false,
-      aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.5,
+      radar: true, tracers: false, teamCheck: true,
+      aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.9,
       autoFire: true, fireRange: 90, aimOnFire: true, fireHold: 260,
       infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
@@ -34,6 +34,7 @@
     source: '', snapReady: false, camReady: false, overlayOn: false,
     lastTouch: 0, taps: [], cleaned: false, guard: '', disarmedAt: 0, patched: 1,
     recoil: {}, lastShot: null, shotIdx: 0, lastGun: -1, lastShotAt: 0,
+    compP: 0, compY: 0, compHold: 0,
     targets: new Map()          // pid -> last time we locked it (for hit inference)
   };
 
@@ -199,24 +200,35 @@
     try { arr = JSON.parse(str.slice(2)); } catch (e) { return str; }
     if (!Array.isArray(arr) || typeof arr[0] !== 'string') return str;
 
-    if (arr[0] === 'in' && Array.isArray(arr[1]) && !S.settings.aimOnFire) {
+    if (arr[0] === 'in' && Array.isArray(arr[1])) {
       const p = arr[1];
       const yaw = +p[3], pitch = +p[4];
-      if (Number.isFinite(yaw) && Number.isFinite(pitch)) {
-        const aim = aimFor(yaw, pitch, 0, 0, false);
-        if (aim) {
-          // keep the world-space movement vector intact across the yaw change
-          const mz = +p[2] || 0, mx = +p[1] || 0;
-          const s0 = Math.sin(yaw), c0 = Math.cos(yaw);
-          const d = -s0 * mz + c0 * mx, f = -c0 * mz - s0 * mx;
-          const s1 = Math.sin(aim.yaw), c1 = Math.cos(aim.yaw);
-          p[1] = r4(c1 * d - s1 * f);
-          p[2] = r4(-(s1 * d + c1 * f));
-          p[3] = r4(aim.yaw); p[4] = r4(aim.pitch);
-          return '42' + JSON.stringify(arr);
-        }
+      if (!Number.isFinite(yaw) || !Number.isFinite(pitch) || S.guard) return str;
+      // the view is snapped while the trigger is down (so the crosshair really moves), and the
+      // accumulated recoil is subtracted from every input until it decays - that is "no recoil".
+      const firing = nowMs() - S.lastShotAt < Math.max(140, S.settings.fireHold);
+      const wantAim = S.settings.aim && (!S.settings.aimOnFire || firing);
+      const wantComp = S.settings.noRecoil && S.compHold > 0;
+      if (!wantAim && !wantComp) return str;
+      let ny = yaw, np = pitch, did = false;
+      if (wantAim) {
+        const aim = aimFor(yaw, pitch, S.shotIdx);
+        if (aim) { ny = aim.yaw; np = aim.pitch; did = true; }
       }
-      return str;
+      if (wantComp) {
+        ny -= S.compY; np = clamp(np - S.compP, -1.54, 1.54);
+        S.compP *= 0.82; S.compY *= 0.82; if (--S.compHold <= 0) { S.compP = 0; S.compY = 0; }
+        did = true;
+      }
+      if (!did) return str;
+      const mz = +p[2] || 0, mx = +p[1] || 0;
+      const s0 = Math.sin(yaw), c0 = Math.cos(yaw);
+      const d = -s0 * mz + c0 * mx, f = -c0 * mz - s0 * mx;      // world-space move vector
+      const s1 = Math.sin(ny), c1 = Math.cos(ny);
+      p[1] = r4(c1 * d - s1 * f);
+      p[2] = r4(-(s1 * d + c1 * f));
+      p[3] = r4(ny); p[4] = r4(np);
+      return '42' + JSON.stringify(arr);
     }
 
     if (arr[0] === 'act' && Array.isArray(arr[1]) && arr[1][0] === 'f') {
@@ -237,7 +249,10 @@
         if (aim) { yaw = aim.yaw; pitch = aim.pitch; pid = aim.pid; head = aim.head; moved = true; S.stats.locks++; S.targets.set(pid, t); }
       }
       const rc = recoilOf(gun, S.shotIdx);
-      if (rc.y || rc.p) { yaw -= rc.y; pitch = clamp(pitch - rc.p, -1.54, 1.54); moved = true; S.stats.comp++; }
+      if (rc.y || rc.p) {
+        yaw -= rc.y; pitch = clamp(pitch - rc.p, -1.54, 1.54); moved = true; S.stats.comp++;
+        S.compY += rc.y; S.compP += rc.p; S.compHold = 8;        // carried into the following inputs
+      }
       if (!moved) return str;
       act[3] = r4(yaw); act[4] = r4(pitch);
       S.lastShot = { at: t, eye, yaw: r4(yaw), pitch: r4(pitch), gun, idx: S.shotIdx, head, pid };
@@ -457,7 +472,6 @@
     }
     if (!octx) return;
     octx.clearRect(0, 0, sceneW, sceneH);
-    if (S.settings.espTest) tag();
     if (!S.settings.esp || S.guard) return;
     const vb = viewBasis();
     const list = enemies();
@@ -465,15 +479,6 @@
     S.stats.draws++;
     for (const e of list) drawEsp(vb, e, COL.enemy);
     if (S.settings.esp && S.settings.radar) radar(list);
-  }
-
-  function tag() {
-    const txt = 'DURNITI v4 · ' + S.stats.enemies + 'en · ' + W.snapHz + 'Hz · ' + R.path;
-    octx.font = '600 10px ui-monospace,monospace';
-    octx.textAlign = 'left';
-    const w = octx.measureText(txt).width + 12;
-    octx.fillStyle = 'rgba(5,16,11,.75)'; octx.fillRect(8, sceneH - 26, w, 18);
-    octx.fillStyle = '#39d98a'; octx.fillText(txt, 14, sceneH - 13);
   }
 
   function drawEsp(vb, e, col) {
@@ -600,17 +605,6 @@
     S, W, R,
     feed: (obj) => onInbound('42' + JSON.stringify(obj)),
     send: (obj) => onOutbound('42' + JSON.stringify(obj)),
-    enemies, viewBasis, aimFor, post, guardTrip,
-    selfTest: () => {
-      const t = [];
-      const add = (ok, msg) => t.push((ok ? 'PASS ' : 'FAIL ') + msg);
-      add(W.snapN > 0, 'wire tapped (' + W.snapN + ' snapshots, ' + W.snapHz + 'Hz, events ' + Object.keys(W.events).join(',') + ')');
-      add(W.you >= 0, 'self pid ' + W.you + ' team ' + W.team + ' (from room.you)');
-      add(R.path === 'three', 'camera: ' + R.path + ' (' + R.camCalls + ' calls, bases ' + R.hookLog.join(' ') + ')');
-      add(R.bones.size > 0, 'rig bones: ' + R.bones.size);
-      add(enemies().length > 0 || W.snapN === 0, 'targets on the wire: ' + enemies().length);
-      add(!S.guard, 'guard: ' + (S.guard || 'quiet'));
-      return t;
-    }
+    enemies, viewBasis, aimFor, post, guardTrip
   };
 })();
