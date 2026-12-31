@@ -1,5 +1,5 @@
 // language: JavaScript, file: durniti-core.js, target: play.callofdurniti.com (userscript + Android WebView)
-// Engine for Call of Durniti. Packet-layer aim / ESP / recoil compensation. v1.1
+// Engine for Call of Durniti. Packet-layer aim / ESP / recoil compensation. v1.2
 //
 // Wire facts (read out of the shipped bundle: index-C6xERIJy / skins-BF7o2Qpk / viewsize-BP5t1iKt / room-Bo4MBUjS):
 //   out : ws.send('42' + JSON.stringify([event, payload]))
@@ -676,7 +676,7 @@
   function hud(vb) {
     const a = clientAim();
     return [
-      'DURNITI v1.1',
+      'DURNITI v1.2',
       'self ' + (S.myPid >= 0 ? '#' + S.myPid + ' t' + S.myTeam : '?  t' + S.myTeam),
       'snap ' + S.snapHz + 'Hz  cam ' + (vb && vb.exact ? 'three' : S.camPath === 'none' ? 'fallback' : S.camPath),
       'fires ' + S.fires + '  locks ' + S.locks + '  tgts ' + S.tgts,
@@ -694,7 +694,7 @@
       background:${COL.back};backdrop-filter:blur(8px);border:1px solid rgba(126,240,192,.35);border-radius:10px;
       padding:10px;max-height:78vh;overflow:auto;font:600 11px/1.5 ui-monospace,monospace;color:${COL.text};box-shadow:0 10px 30px rgba(0,0,0,.5);`;
     const head = document.createElement('div');
-    head.textContent = 'DURNITI · v1.1';
+    head.textContent = 'DURNITI · v1.2';
     head.style.cssText = 'color:#7ef0c0;letter-spacing:.08em;margin-bottom:8px;cursor:move;user-select:none;';
     el.appendChild(head);
     const row = (label, key, type) => {
