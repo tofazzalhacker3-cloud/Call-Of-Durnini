@@ -1,55 +1,63 @@
-# DURNITI panel - restore the original game app (English UI)
-$ErrorActionPreference = 'Stop'
-$here = Split-Path -Parent $MyInvocation.MyCommand.Path
-function Say($msg, $color = 'Gray') { Write-Host $msg -ForegroundColor $color }
+# DURNITI panel - undo. Puts the original game app back and removes the loose engine.
+#   restore-panel.bat
+#   restore-panel.bat "C:\...\call-of-durniti"
 
-Say ""
-Say "  DURNITI panel - restore" 'Cyan'
-Say "  ----------------------" 'DarkCyan'
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'durniti-common.ps1')
+
+$argPath = $null
+foreach ($a in $args) { if ($a) { $argPath = $a } }
+
+Say ''
+Say '  DURNITI panel - restore' 'Cyan'
+Say '  ----------------------' 'DarkCyan'
+Say ''
 
 $gameDir = $null
-if ($args.Count -ge 1 -and $args[0]) {
-  $gameDir = $args[0]
-  if (Test-Path (Join-Path $gameDir 'Call of Durniti.exe')) { $gameDir = Split-Path -Parent $gameDir }
+if ($argPath) {
+  $gameDir = $argPath.Trim('"')
+  if (Test-Path $gameDir -PathType Leaf) { $gameDir = Split-Path -Parent $gameDir }
 }
+if (-not $gameDir) { $gameDir = Find-GameDir }
+if (-not $gameDir) { $gameDir = Pick-GameDir }
 if (-not $gameDir) {
-  $candidates = @(
-    (Join-Path $env:LOCALAPPDATA 'Programs\call-of-durniti'),
-    (Join-Path $env:LOCALAPPDATA 'Programs\Call of Durniti'),
-    (Join-Path $env:LOCALAPPDATA 'call-of-durniti'),
-    (Join-Path $env:ProgramFiles 'Call of Durniti'),
-    (Join-Path ${env:ProgramFiles(x86)} 'Call of Durniti')
-  )
-  foreach ($c in $candidates) {
-    if ($c -and (Test-Path (Join-Path $c 'resources\app.asar'))) { $gameDir = $c; break }
-  }
+  Say '  ERROR: game folder not found. Drag the exe onto this file.' 'Red'
+  exit 1
 }
-if (-not $gameDir) { Say "  ERROR: game folder not found. Drag 'Call of Durniti.exe' onto this file." 'Red'; exit 1 }
 
-$res = Join-Path $gameDir 'resources'
+$res    = Join-Path $gameDir 'resources'
 $target = Join-Path $res 'app.asar'
-$bak = "$target.orig"
-Say "  Game folder : $gameDir"
-if (-not (Test-Path $bak)) { Say "  No backup found - nothing was changed on this machine." 'Yellow'; exit 1 }
+$orig   = $target + '.orig'
+$engine = Join-Path $res 'durniti-panel.js'
+Say ('  Game folder : ' + $gameDir) 'Gray'
 
-$running = @()
-foreach ($n in @('Call of Durniti','call-of-durniti','CallOfDurniti')) {
-  $p = Get-Process -Name $n -ErrorAction SilentlyContinue; if ($p) { $running += $p }
+Stop-Game
+
+if (-not (Test-Writable $target)) {
+  if (Invoke-Elevated (Join-Path $PSScriptRoot 'restore-panel.ps1') ('"{0}"' -f $gameDir)) { exit 0 }
 }
-if ($running.Count -gt 0) {
-  Say "  Closing the game first..." 'Yellow'
-  $running | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch {} }
-  Start-Sleep -Seconds 2
-  $still = Get-Process -Name 'Call of Durniti','call-of-durniti','CallOfDurniti' -ErrorAction SilentlyContinue
-  if ($still) { $still | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
+
+$source = $orig
+if (-not (Test-Path $source)) {
+  Say '  No local backup - downloading the original app.asar from GitHub.' 'Yellow'
+  $source = Fetch 'original app.asar' 'exe-patch/app.asar.orig' 'main.js'
 }
+if (-not $source) { Say '  ERROR: nothing to restore from.' 'Red'; exit 1 }
 
 $done = $false
 for ($i = 1; $i -le 5; $i++) {
-  try { Copy-Item $bak $target -Force; $done = $true; break } catch { Say "  Attempt $i failed: $($_.Exception.Message)" 'Yellow'; Start-Sleep -Seconds 2 }
+  try { Copy-Item $source $target -Force; $done = $true; break }
+  catch { Say ('  attempt {0} failed: {1}' -f $i, $_.Exception.Message) 'Yellow'; Stop-Game; Start-Sleep -Seconds 2 }
 }
-if (-not $done) { Say "  ERROR: could not restore. Close the game and run this as administrator." 'Red'; exit 1 }
-Remove-Item (Join-Path $res 'durniti-panel.js') -Force -ErrorAction SilentlyContinue
-Say ""
-Say "  [OK] The game is back to its original state." 'Green'
-Say ""
+if (-not $done) { Say '  ERROR: could not write app.asar (close the game, run as administrator).' 'Red'; exit 1 }
+
+if (Test-AsarPatched $target) { Say '  WARNING: app.asar still looks patched.' 'Yellow' }
+else { Say '  Original app.asar restored.' 'Green' }
+
+if (Test-Path $engine) {
+  try { Remove-Item $engine -Force; Say '  Loose engine removed.' 'Green' }
+  catch { Say '  Could not remove durniti-panel.js - delete it by hand if you want.' 'Yellow' }
+}
+Say ''
+Say '  [OK] The game is clean again.' 'Green'
+Say ''

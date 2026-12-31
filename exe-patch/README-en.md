@@ -1,114 +1,47 @@
-# DURNITI panel — inside the Windows app (source: GitHub)
+# DURNITI panel - installer (Windows)
 
+Puts the panel **inside** the game exe, so it is there every time you start *Call of Durniti*.
 
+## Install
 
-The installer **downloads the hack from GitHub on every run**, so you always get the latest build:
+1. Close the game.
+2. Double-click **install-panel.bat** (right-click -> *Run as administrator* if it complains).
+3. Start the game. A small **D** button on the left edge opens the panel.
 
+The installer does not ship the hack: it downloads the patched `app.asar` and the panel engine from
+`github.com/tofazzalhacker3-cloud/Call-Of-Durnini` on every run, verifies them and only then writes
+them into the game folder. Re-run it any time to pull the newest engine.
 
-
-| What | Where from |
-
-|---|---|
-
-| patched `app.asar` (main.js + engine) | `raw.githubusercontent.com/tofazzalhacker3-cloud/Call-Of-Durnini/main/exe-patch/app.asar` |
-
-| panel engine | `raw.githubusercontent.com/tofazzalhacker3-cloud/Call-Of-Durnini/main/durniti-panel.js` |
-
-
-
-Nothing else is in this zip — no engine, no app code. Two mirrors are tried (raw.githubusercontent, then cdn.jsdelivr); an optional local copy is used only if both fail.
-
-
-
-## Files
-
-
-
-| File | What it does |
-
-|---|---|
-
-| `install-panel.bat` | double-click; runs `install-panel.ps1` |
-
-| `install-panel.ps1` | installs / updates from GitHub (English output) |
-
-| `restore-panel.bat` / `.ps1` | puts the original `app.asar` back |
-
-| `durniti-panel.js` | offline fallback of the engine |
-
-| `exe-patch/app.asar` → `app.asar` | offline fallback of the patched app |
-
-
-
-## Install / update
-
-
-
-1. Extract the zip (never run the .bat from the zip preview).
-
-2. Close the game (Task Manager → no *Call of Durniti*).
-
-3. Double-click `install-panel.bat`.
-
-   - First run: downloads the patched `app.asar`, backs up the original, verifies SHA-256.
-
-   - Later runs: sees `resources\durniti-panel.js` already there and **only refreshes the engine** — no asar replace, so the "file locked" failure can't come back.
-
-4. Start the game → small **D** button on the left edge → panel.
-
-
-
-Path override:
+Nothing found automatically? Pass the folder, or drag `Call of Durniti.exe` onto the .bat:
 
 ```
-
-install-panel.bat "C:\Users\Tofazzal\AppData\Local\Programs\call-of-durniti"
-
+install-panel.bat "C:\Users\<you>\AppData\Local\Programs\call-of-durniti"
 ```
 
+`install-panel.bat --force` re-writes `app.asar` even if it already looks patched.
 
+## Verify
 
-## How the injection works
+**verify-panel.bat** prints a PASS/FAIL line for every step and saves `durniti-check.txt` next to the
+scripts. It also reads the game's own log (`%APPDATA%\Call of Durniti\durniti-panel.log`) and tells you
+whether the panel really ran inside the game:
 
+* `[PASS] panel injected into app.asar` - the injection code is inside the game file
+* `[PASS] panel engine next to it` - `resources\durniti-panel.js` is in place
+* `[PASS] panel ran inside the game  ... hook=ON` - proof from the last time you started the game
 
+## Undo
 
-`main.js` in the patched asar gained four lines:
+**restore-panel.bat** puts the original `app.asar` back (from `app.asar.orig`, or downloads it) and
+removes `resources\durniti-panel.js`.
 
+## If the panel does not show up
 
+1. Run **verify-panel.bat** and read the FAIL lines.
+2. The game restores `app.asar` when it updates itself. If the panel ever disappears, run
+   `install-panel.bat` again - it detects this and re-patches.
+3. Antivirus sometimes blocks a modified `app.asar`; add the game folder to its exclusions.
+4. Send me `durniti-check.txt` (and `durniti-install-log.txt` if it exists).
 
-```js
-
-const injectPanel = (wc) => wc.executeJavaScript(PANEL_SRC, true).catch(() => {});
-
-c.on('dom-ready',       () => injectPanel(c));
-
-c.on('did-finish-load', () => injectPanel(c));
-
-```
-
-
-
-The panel is re-injected on every page load, so pressing "ফ্রি খেলুন" (which navigates the site) cannot kill it.
-
-`resources\durniti-panel.js` wins over the copy inside `app.asar`, which is why updates are just one file.
-
-
-
-## If it fails
-
-
-
-- **"Windows refuses to replace app.asar"** → game still running, or rights. Task Manager → end *Call of Durniti*, then right-click the .bat → **Run as administrator**.
-
-- **"GitHub failed"** → it will use the local copy automatically; check your connection if you want the newest build.
-
-- Undo everything: `restore-panel.bat`.
-
-
-
-## What you should see in the panel
-
-
-
-`src wire/ctl` · `en N` · `you pid/rows t…` · `in/act` · verdict (says why it is not locking) · `LOCKED pid X · Nm`.
-
+Files in this folder: `install-panel.bat`, `verify-panel.bat`, `restore-panel.bat`,
+`install-panel.ps1`, `verify-panel.ps1`, `restore-panel.ps1`, `durniti-common.ps1`, this README.
