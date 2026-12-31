@@ -46,6 +46,7 @@ const ok = (c, msg) => { c ? (pass++, console.log('  ok   ' + msg)) : (fail++, c
 /* ---------- helpers ---------- */
 const D2R = Math.PI / 180;
 const pkt = (ev, payload) => '42' + JSON.stringify([ev, payload]);
+const setCam = o => { S.cam = o; S.camAt = performance.now(); S.camScore = 100; S.camMap.clear(); S.camMap.set({}, { c: o, at: performance.now() }); };
 const row = (pid, x, y, z, yaw, pitch, hp, flags, team) =>
   [pid, x, y, z, yaw, pitch, hp, flags, 0, 0, team, 0, team, 0, 0];
 
@@ -80,8 +81,7 @@ S.myPid = -1; S.me = null; S.sentAims.length = 0;
 // nobody echoes my aim: every row has a distinct angle
 for (const r of roster) { r[4] = r[0] * 0.011; r[5] = 0.02; }
 // but the render camera sits inside row 7
-S.cam = { px: 0, py: 1.55, pz: 0, rx: 1, ry: 0, rz: 0, ux: 0, uy: 1, uz: 0, fx: 0, fy: 0, fz: -1, fov: 80, aspect: 1920 / 1080, zoom: 1 };
-S.camAt = performance.now(); S.camScore = 100;
+setCam({ px: 0, py: 1.55, pz: 0, rx: 1, ry: 0, rz: 0, ux: 0, uy: 1, uz: 0, fx: 0, fy: 0, fz: -1, fov: 80, aspect: 1920 / 1080, zoom: 1 });
 onInbound(snap(roster, { tm: 0, vx: 0, vz: 0 }));
 ok(S.myPid === 7, 'resolved self from camera position -> pid ' + S.myPid);
 
@@ -109,8 +109,7 @@ const expPitchC = Math.asin((1.0 - 1.55) / Math.hypot(0.6, 12));
 near(fire2[4], expPitchC, 3e-3, 'crouched head pitch (expected ' + expPitchC.toFixed(4) + ')');
 
 console.log('\n5. ESP projection — exact camera path');
-S.cam = { px: 0, py: 1.55, pz: 0, rx: 1, ry: 0, rz: 0, ux: 0, uy: 1, uz: 0, fx: 0, fy: 0, fz: -1, fov: 62, aspect: 1920 / 1080, zoom: 1 };
-S.camAt = performance.now(); S.camScore = 100;
+setCam({ px: 0, py: 1.55, pz: 0, rx: 1, ry: 0, rz: 0, ux: 0, uy: 1, uz: 0, fx: 0, fy: 0, fz: -1, fov: 62, aspect: 1920 / 1080, zoom: 1 });
 const p = D.project(0.6, 1.55, -12);
 const tanV = Math.tan(62 * D2R / 2);
 const gx = (0.6 / (12 * tanV * (1920 / 1080)) * 0.5 + 0.5) * 1920;
@@ -119,7 +118,7 @@ near(p.x, gx, 1.5, 'screen x of a point 12 m ahead, 0.6 m right');
 near(p.y, gy, 1.5, 'screen y on the horizon line');
 
 console.log('\n6. ESP projection — fallback path (no camera hook)');
-S.cam = null; S.camScore = -1; S.sentAims.length = 0;
+S.cam = null; S.camScore = -1; S.camMap.clear(); S.sentAims.length = 0;
 sendIn(0, 0);
 for (const r of roster) if (r[0] === 7) { r[4] = 0; r[5] = 0; r[1] = 0; r[2] = 0; r[3] = 0; r[7] = 1; }
 onInbound(snap(roster, { tm: 0, vx: 0, vz: 0 }));
@@ -164,7 +163,7 @@ pass++; console.log('  ok   survived ' + junk.length + ' malformed frames');
 
 
 console.log('\n10. regression: v1.0 bug — velocity-only resolution (own row must be a candidate)');
-S.myPid = -1; S.me = null; S.helloPid = -1; S.sentAims.length = 0; S.cam = null; S.camScore = -1; S.shadow.clear();
+S.myPid = -1; S.me = null; S.helloPid = -1; S.roomPid = -1; S.snapMePid = -1; S.sentAims.length = 0; S.cam = null; S.camScore = -1; S.camMap.clear(); S.shadow.clear();
 const moving = roster.map(r => r.slice());
 for (const r of moving) { r[1] = 0; r[2] = 0; r[3] = -30; r[4] = 0.5; r[5] = 0; r[7] = 1; }
 let resolvedAt = -1;

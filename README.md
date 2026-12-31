@@ -46,6 +46,48 @@ If `fires` climbs but `locks` stays 0, the interception is fine and the problem 
 
 ---
 
+## 0b. v1.2 — teammates hidden, three hook actually attached, live-verified in a headless browser
+
+| change | detail |
+|---|---|
+| **teammates off the overlay** | `espMates` defaults to **off**. Your own team is never drawn — only enemies (and bots, if `bots` is on). Toggle `show mates` in the panel if you ever want them back. |
+| **`camPath` was `fail:no PerspectiveCamera`** | the three chunk is *not* built from the standard names. Its export map is 122 minified aliases (`$`, `$t`, `A`, `At`, `O`, …) with `name` values like `is`, `sm`, `e`. `T.PerspectiveCamera` does not exist. Fixed by duck-typing: every export that owns `updateMatrixWorld` on its own prototype gets wrapped, and the camera is identified by `this.isPerspectiveCamera`. |
+| **live proof of the camera path** | headless Chromium on the real site: `camPath: "three"`, `hookLog: ["bases=3 keys=122","patched is","patched sm","patched e"]`, `camCalls: 200442`, live `cam = {px:0, py:1.34, pz:5.3, fov:36, aspect:1.778}`. The hook is attached and firing every frame on the shipping build. |
+| **dguard channel monitor** | every inbound event name is counted now (`S.events`), and `dguard` / `warn` frames are surfaced. The self-test prints `dguard channel: quiet`. If the server ever flags you, you see it in the HUD instead of a ban email. |
+
+What that means in practice: on the menu and in the loading scene the projection is exact and driven by the game's own camera, not a 60° guess.
+
+### 0b-1. the bug that actually broke the ESP on a real phone: unknown self-pid
+
+On the live server the client never sends an input frame while the pointer is unlocked, so the
+"echo" fingerprint that v1.1 used to find your own pid never arrived — `myPid` stayed `-1`, the
+overlay had no `me`, and every box was drawn relative to the *wrong* reference. The server hands
+the pid over directly in the room payload instead:
+
+```
+inbound  ["room", { code, mode, map, size, bots, solo, diff, phase, roster, you: <pid>, ... }]
+         you: 5          -> my pid is 5, team from that roster row
+```
+
+`selfTest()` on the live server now reads `PASS self resolved (pid 5, team 0)` with 10 real
+players streaming at ~17 Hz. `room.you` is tried first, then the hello ack, then the aim echo,
+then camera containment, then velocity — in that order of confidence.
+
+### 0b-2. verify it on your phone in ten seconds
+
+Open the panel (the small **D** button). Two counters at the bottom are the proof:
+
+| counter | means |
+|---|---|
+| `wire` | input/fire packets already rewritten by the aimbot. Fire one shot at a wall — it must go up by 1. |
+| `locks` | shots where a real enemy was inside the 18° cone and got snapped. |
+| `snap Hz` | snapshot rate from the server. If it is 0 you are not in a match yet. |
+| `self` | your pid + team. Must not be `-1/-1`. |
+
+Then `selfTest()` prints seven PASS/FAIL lines. Anything FAIL is a real fault, not a guess.
+
+---
+
 ## 1. Install
 
 **Desktop.** Tampermonkey → new script → paste `durniti.user.js` → save. Open the game. `Insert` (or `F2`) toggles the panel.

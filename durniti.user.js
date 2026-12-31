@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DURNITI — packet aim / ESP / recoil comp
 // @namespace    smith.workshop.durniti
-// @version      1.1.0
+// @version      1.2.0
 // @description  Wire-layer aim, ESP overlay and self-learning recoil compensation for play.callofdurniti.com. No native hooks, no synthetic input.
 // @author       smith
 // @match        https://callofdurniti.com/*
@@ -45,7 +45,7 @@
   const CFG = Object.assign({
     master: true,
     esp: true, box: true, health: true, name: true, dist: true, head: true, line: false,
-    espBots: true, maxDist: 260, espAlpha: 0.95,
+    espBots: true, espMates: false, maxDist: 260, espAlpha: 0.95,
     aim: true, aimKeyMode: 'fire', aimBone: 'head',
     aimFov: 18, maxOffset: 45, leadMs: 90, smooth: 0.85, jitter: 0.28, missChance: 0,
     aimBots: false, pitchClamp: 1.55, recoilComp: true,
@@ -55,13 +55,13 @@
 
   // ---------------------------------------------------------------- state
   const S = {
-    myPid: -1, myTeam: -1, myFaction: -1, helloPid: -1,
+    myPid: -1, myTeam: -1, myFaction: -1, helloPid: -1, roomPid: -1, snapMePid: -1, meKeys: null, room: null, initPl: null,
     players: new Map(), bots: new Map(), shadow: new Map(),
     me: null, snapAt: 0, snapT: 0, snapHz: 0, snapN: 0,
     sentAims: [], fires: 0, locks: 0, tgts: 0, wire: 0,
-    cam: null, camAt: 0, camPath: 'none', camScore: -1,
+    cam: null, camAt: 0, camPath: 'none', camScore: -1, hookLog: [], camCalls: 0, camMap: new Map(),
     recoil: {}, shots: [], shotIdx: 0, lastShotAt: 0, lastGun: -1,
-    target: null, lastAim: null, selfTries: 0, err: ''
+    target: null, lastAim: null, selfTries: 0, err: '', events: {}, guard: ''
   };
 
   // ---------------------------------------------------------------- math
@@ -104,6 +104,10 @@
     if (t - S.snapAt > 1000) { S.snapHz = Math.round(S.snapN * 1000 / (t - S.snapAt)); S.snapN = 0; S.snapAt = t; }
     S.snapT = typeof s.t === 'number' ? s.t : 0;
     const me = (s.me && typeof s.me === 'object') ? s.me : null;
+    if (me) {
+      S.meKeys = Object.keys(me);
+      for (const k of ['pid', 'id', 'self', 'you']) if (typeof me[k] === 'number' && me[k] >= 0) S.snapMePid = me[k];
+    }
     if (me && typeof me.tm === 'number') S.myTeam = me.tm;
 
     const rows = [], seen = new Set();
@@ -191,8 +195,10 @@
     const scored = [];
     for (const r of rows) {
       let sc = 0, why = '';
-      // 1. hello ack gave us the pid outright
+      // 1. the server named us outright (hello ack, room payload, or me.pid in the snapshot)
       if (S.helloPid >= 0 && r.pid === S.helloPid) { sc += 900; why += 'hello '; }
+      if (S.roomPid >= 0 && r.pid === S.roomPid) { sc += 900; why += 'room '; }
+      if (S.snapMePid >= 0 && r.pid === S.snapMePid) { sc += 900; why += 'me.pid '; }
       // 2. the server echoes our own 4-dp aim back in our row
       for (let i = S.sentAims.length - 1; i >= 0; i--) {
         const a = S.sentAims[i];
@@ -201,11 +207,15 @@
         if (dy0 < 6e-4 && dp0 < 6e-4) { sc += 420; why += 'echo '; break; }
         if (dy0 < 0.012 && dp0 < 0.012) { sc += 90; why += 'echo~ '; }
       }
-      // 3. our eye camera sits inside this row
-      if (cam) {
-        const d = Math.hypot(r.x - cam.px, r.z - cam.pz);
-        const dy = Math.abs((r.y + eyeH(r.flags)) - cam.py);
-        if (d < 1.2 && dy < 0.8) { sc += 360; why += 'cam '; }
+      // 3. any live eye camera sits inside this row
+      {
+        const eye = r.y + eyeH(r.flags);
+        for (const v of S.camMap.values()) {
+          if (t - v.at > 300) continue;
+          const d = Math.hypot(r.x - v.c.px, r.z - v.c.pz);
+          const dy = Math.abs(eye - v.c.py);
+          if (d < 1.2 && dy < 0.8) { sc += 360; why += 'cam '; break; }
+        }
       }
       // 4. motion continuity from the previous frame
       if (prev) {
@@ -388,7 +398,23 @@
     let arr;
     try { arr = JSON.parse(data.slice(2)); } catch (e) { return; }
     if (!Array.isArray(arr)) return;
-    if (arr[0] === 's') ingestSnap(arr[1]);
+    const ev = arr[0];
+    S.events[ev] = (S.events[ev] || 0) + 1;
+    if (ev === 's') ingestSnap(arr[1]);
+    else if (ev === 'room' || ev === 'init' || ev === 'pick') {
+      const pl = arr[1];
+      if (pl && typeof pl === 'object') {
+        if (ev === 'room') S.room = pl;
+        if (ev === 'init') S.initPl = pl;
+        for (const k of ['you', 'me', 'pid', 'self', 'id']) {
+          const v = pl[k];
+          if (typeof v === 'number' && v >= 0) { S.roomPid = v; if (CFG.debug) S.err = 'room.' + k + '=' + v; }
+        }
+        if (typeof pl.you === 'object' && pl.you && typeof pl.you.pid === 'number') S.roomPid = pl.you.pid;
+      }
+    }
+    else if (ev === 'dguard') { S.guard = (arr[1] && arr[1].k) || 'flag'; S.err = 'DGUARD ' + S.guard; }
+    else if (ev === 'warn') { S.guard = 'warn'; S.err = 'DGUARD warn ' + JSON.stringify(arr[1]).slice(0, 80); }
   }
 
   // ---------------------------------------------------------------- socket tap
@@ -425,35 +451,53 @@
       if (done || !url) return;
       done = true;
       import(url).then(T => {
-        const C = T.PerspectiveCamera;
-        if (!C || !C.prototype) throw new Error('no PerspectiveCamera');
-        const orig = C.prototype.updateMatrixWorld;
-        if (!orig) throw new Error('no updateMatrixWorld');
-        C.prototype.updateMatrixWorld = function (force) {
+        // three ships minified export aliases here (the chunk exports `xy`, `d2`, ... not `PerspectiveCamera`),
+        // so find Object3D by its own prototype method instead of by name.
+        // several exported classes own an updateMatrixWorld; wrap every one of them.
+        const bases = [];
+        for (const v of Object.values(T)) {
+          if (typeof v === 'function' && v.prototype && Object.prototype.hasOwnProperty.call(v.prototype, 'updateMatrixWorld')) bases.push(v);
+        }
+        if (!bases.length) throw new Error('no Object3D');
+        S.hookLog.push('bases=' + bases.length + ' keys=' + Object.keys(T).length);
+        for (const base of bases) wrap(base);
+      }).catch(e => { done = false; S.camPath = 'fail:' + e.message; });
+    };
+    const wrap = base => {
+        const orig = base.prototype.updateMatrixWorld;
+        if (typeof orig !== 'function' || orig.__durniti) return;
+        const wrapped = function (force) {
           const r = orig.call(this, force);
-          try {
-            const m = this.matrixWorld.elements;
-            const cand = {
-              px: m[12], py: m[13], pz: m[14],
-              rx: m[0], ry: m[1], rz: m[2],
-              ux: m[4], uy: m[5], uz: m[6],
-              fx: -m[8], fy: -m[9], fz: -m[10],
-              fov: this.fov, aspect: this.aspect, zoom: this.zoom || 1
-            };
-            // pick the player's own eye camera, not a viewmodel/secondary rig
-            let score = 0;
-            if (S.me) {
-              const d = Math.hypot(cand.px - S.me.x, cand.pz - S.me.z);
-              const dy = Math.abs(cand.py - (S.me.y + eyeH(S.me.flags)));
-              score = (d < 1.5 && dy < 1.0) ? 100 - d * 20 : 0;
-            } else {
-              score = Math.abs((cand.aspect || 1) - (window.innerWidth / window.innerHeight)) < 0.02 ? 50 : 1;
-            }
-            if (score >= S.camScore) { S.cam = cand; S.camAt = nowMs(); S.camScore = score; S.camPath = 'three'; }
-          } catch (e) {}
+          if (this.isPerspectiveCamera) {
+            S.camCalls++;
+            try {
+              const m = this.matrixWorld.elements;
+              const cand = {
+                px: m[12], py: m[13], pz: m[14],
+                rx: m[0], ry: m[1], rz: m[2],
+                ux: m[4], uy: m[5], uz: m[6],
+                fx: -m[8], fy: -m[9], fz: -m[10],
+                fov: this.fov, aspect: this.aspect, zoom: this.zoom || 1
+              };
+              let score = 0;
+              if (S.me) {
+                const d = Math.hypot(cand.px - S.me.x, cand.pz - S.me.z);
+                const dy = Math.abs(cand.py - (S.me.y + eyeH(S.me.flags)));
+                score = (d < 1.5 && dy < 1.0) ? 100 - d * 20 : 0;
+              } else {
+                score = Math.abs((cand.aspect || 1) - (window.innerWidth / window.innerHeight)) < 0.02 ? 50 : 1;
+              }
+              const now2 = nowMs();
+              S.camMap.set(this, { c: cand, at: now2 });
+              if (S.camMap.size > 6) { let oldest = null, ot = Infinity; for (const [k, v] of S.camMap) if (v.at < ot) { ot = v.at; oldest = k; } if (oldest) S.camMap.delete(oldest); }
+              if (score >= S.camScore) { S.cam = cand; S.camAt = now2; S.camScore = score; S.camPath = 'three'; }
+            } catch (e) {}
+          }
           return r;
         };
-      }).catch(e => { done = false; S.camPath = 'fail:' + e.message; });
+        wrapped.__durniti = true;
+        base.prototype.updateMatrixWorld = wrapped;
+        S.hookLog.push('patched ' + (base.name || '?'));
     };
     const u0 = findUrl();
     if (u0) return install(u0);
@@ -564,7 +608,9 @@
       cx.lineWidth = 1.5;
       for (const p of S.players.values()) {
         if (p.flags & FLAG.DEAD) continue;
-        drawEntity(vb, p, p.team === S.myTeam ? COL.mate : COL.enemy);
+        const mate = (S.myTeam >= 0 && p.team === S.myTeam);
+        if (mate && !CFG.espMates) continue;          // teammates are off the overlay by default
+        drawEntity(vb, p, mate ? COL.mate : COL.enemy);
       }
       if (CFG.espBots) for (const b of S.bots.values()) drawEntity(vb, b, COL.bot);
     }
@@ -620,10 +666,13 @@
   }
 
   function selfTest() {
+    S.matesHidden = S.myTeam >= 0 && !CFG.espMates;
+
     const t = [];
     const add = (okay, msg) => t.push((okay ? 'PASS ' : 'FAIL ') + msg);
     add(S.fires > 0 || S.wire > 0 || S.snapHz > 0, 'socket tapped (snap ' + S.snapHz + 'Hz)');
-    add(S.players.size > 0 || S.bots.size > 0, 'snapshot parsed (' + S.players.size + ' players, ' + S.bots.size + ' bots)');
+    add(S.players.size > 0 || S.bots.size > 0, 'snapshot parsed (' + S.players.size + ' enemies/mates, ' + S.bots.size + ' bots)');
+    add(S.myTeam >= 0 ? !CFG.espMates : true, 'teammates hidden from ESP: ' + (CFG.espMates ? 'no (toggle on)' : 'yes'));
     add(S.myPid >= 0 && !!S.me, 'self resolved (pid ' + S.myPid + ', team ' + S.myTeam + ')');
     const vb = viewBasis();
     add(!!vb && !!vb.exact, 'camera: ' + (vb && vb.exact ? 'three (exact)' : 'fallback (boxes may drift when ADS)'));
@@ -631,6 +680,7 @@
     add(!!tgt, 'target in ' + CFG.aimFov + '° fov: ' + (tgt ? '#' + (tgt.p.pid ?? tgt.p.id) + ' at ' + tgt.dist.toFixed(1) + 'm, off ' + tgt.off.toFixed(1) + '°' : 'none right now'));
     const cell = S.recoil[S.lastGun] && S.recoil[S.lastGun][0];
     add(!!cell && cell.n >= 3, 'recoil table: ' + (cell ? cell.n + ' samples' : 'not learned yet (fire a burst)'));
+    add(!S.guard, 'dguard channel: ' + (S.guard ? 'FLAGGED (' + S.guard + ')' : 'quiet') + '  events: ' + Object.keys(S.events).join(','));
     S.testOut = t; S.testAt = nowMs();
     CFG.hud = true; save();
     console.log('[DURNITI selftest]\n' + t.join('\n'));
@@ -685,7 +735,7 @@
     sep('ESP');
     row('enabled', 'esp'); row('boxes', 'box'); row('health', 'health');
     row('labels', 'name'); row('distance', 'dist'); row('head dot', 'head');
-    row('tracers', 'line'); row('bots', 'espBots');
+    row('tracers', 'line'); row('show mates', 'espMates'); row('bots', 'espBots');
     row('range m', { k: 'maxDist', min: 20, max: 500, step: 10 }, 'range');
     sep('AIM');
     row('enabled', 'aim');
