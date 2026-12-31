@@ -75,8 +75,7 @@
         if (typeof data === 'string' && data.length > 3) {
           const c0 = data.charCodeAt(0);
           if (c0 === 52 || c0 === 91) {            // "42[" socket.io frame, or a bare "[" lane frame
-            sock = this;
-            const out = onOutbound(data);
+            const out = onOutbound(data, this);
             if (out !== data) data = out;
           }
         }
@@ -161,7 +160,7 @@
         const row = {
           pid, x: +r[1], y: +r[2], z: +r[3], yaw: +r[4], pitch: +r[5], hp: +r[6], flags: r[7] | 0,
           slot: r[8] | 0, team: Number.isFinite(r[12]) ? r[12] | 0 : -1, gun: r[14] | 0,
-          fac: Number.isFinite(r[10]) ? r[10] | 0 : -1,
+          fac: -1,                        // r[10] is the skin id (fi), not faction; team is r[12]
           vx: 0, vz: 0, at: t
         };
         const prev = prevRows.get(pid);
@@ -240,7 +239,7 @@
   }
 
   // ============================================================ outbound wire: aim
-  function onOutbound(str) {
+  function onOutbound(str, ws) {
     S.stats.outSeen = (S.stats.outSeen || 0) + 1;
     const lead = (str.charCodeAt(0) === 91) ? 0 : 2;    // bare "[" vs "42["
     let arr;
@@ -250,7 +249,8 @@
     S.types = S.types || {};
     S.types[arr[0]] = (S.types[arr[0]] || 0) + 1;
 
-    if (arr[0] === 'in' && Array.isArray(arr[1])) { S.inSeen++; S.actSeen = S.actSeen; }
+    if ((arr[0] === 'in' || arr[0] === 'act') && ws) sock = ws;   // never let the lane socket hijack sock
+    if (arr[0] === 'in' && Array.isArray(arr[1])) S.inSeen++;
     if (arr[0] === 'act') S.actSeen++;
     if (arr[0] === 'in' && Array.isArray(arr[1])) {
       const p = arr[1];
@@ -602,7 +602,7 @@
   // aim state every tick, and a local/offline sim never sends an `in` packet at all. Finding that
   // state and writing the aim into it is what makes the lock actually bite on every build.
   // The search walks React fibers (plain property reads) - nothing on the guard's watchlist.
-  let ctl = null, ctlAt = 0, ctlTries = 0;
+  let ctl = null, ctlAt = -1e9, ctlTries = 0;
   function looksLikeCtl(o) {
     if (!o || typeof o !== 'object') return false;
     try {
@@ -612,16 +612,25 @@
   }
   function scanForCtl(o, depth) {
     if (!o || typeof o !== 'object' || depth <= 0) return null;
-    let n = 0;
-    for (const k in o) {
-      if (n++ > 260) break;
-      let v;
-      try { v = o[k]; } catch (e) { continue; }
-      if (!v || typeof v !== 'object') continue;
-      if (looksLikeCtl(v)) return v;
-      if (v.current && looksLikeCtl(v.current)) return v.current;
-      if (v.game && looksLikeCtl(v.game)) return v.game;
-      if (v.state && looksLikeCtl(v.state)) return v.state;
+    const seen = new Set(), q = [o];
+    let objs = 0;
+    while (q.length && objs < 250) {
+      const cur = q.shift();
+      if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+      seen.add(cur); objs++;
+      if (looksLikeCtl(cur)) return cur;
+      if (cur.current && looksLikeCtl(cur.current)) return cur.current;
+      if (cur.game && looksLikeCtl(cur.game)) return cur.game;
+      if (cur.state && looksLikeCtl(cur.state)) return cur.state;
+      if (depth > 1) {
+        let n = 0;
+        for (const k in cur) {
+          if (n++ > 60) break;
+          let v;
+          try { v = cur[k]; } catch (e) { continue; }
+          if (v && typeof v === 'object') q.push(v);
+        }
+      }
     }
     return null;
   }
@@ -645,30 +654,31 @@
     if (ctl) { S.source = 'ctl'; return ctl; }
     if (ctlTries > 40) return ctl;
     try {
-      const roots = [];
       const el = document.getElementById('root') || document.body;
-      if (el) roots.push(el);
-      for (const r of roots) {
-        const keys = Object.keys(r).filter(k => k.indexOf('__reactContainer$') === 0 || k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
-        const stack = keys.map(k => r[k]);
+      if (el) {
+        const keys = Object.keys(el).filter(k => k.indexOf('__reactContainer$') === 0 || k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
+        // React 19 puts the real root fiber on host[containerKey].stateNode.current;
+        // React 18 puts it directly on host[containerKey]. Include both.
+        const stack = [];
+        for (const k of keys) { stack.push(el[k]); if (el[k]?.stateNode?.current) stack.push(el[k].stateNode.current); }
         let n = 0;
-        while (stack.length && n++ < 6000) {
+        while (stack.length && n++ < 12000) {
           const f = stack.pop();
           if (!f || typeof f !== 'object') continue;
-          const props = f.memoizedProps || f.pendingProps;
-          if (props && typeof props === 'object') {
-            for (const k in props) {
-              const v = props[k];
-              if (looksLikeCtl(v)) { ctl = v; break; }
-              if (v && typeof v === 'object' && looksLikeCtl(v.current)) { ctl = v.current; break; }
-            }
+          // the new bundle's X0(p) setter keeps the controller inside a hook's memoizedState
+          // (or ref.current), NOT in memoizedProps - scanning hooks is what makes aimlock bite.
+          const bags = [f.memoizedProps, f.pendingProps, f.ref, f.stateNode];
+          let h = f.memoizedState, hn = 0;
+          while (h && typeof h === 'object' && hn++ < 40) { bags.push(h.memoizedState, h); h = h.next; }
+          for (const bag of bags) {
+            const hit = scanForCtl(bag, 2);
+            if (hit) { ctl = hit; break; }
           }
           if (ctl) break;
           if (f.child) stack.push(f.child);
           if (f.sibling) stack.push(f.sibling);
           if (f.alternate) stack.push(f.alternate);
         }
-        if (ctl) break;
       }
     } catch (e) {}
     if (ctl) S.source = 'ctl';
