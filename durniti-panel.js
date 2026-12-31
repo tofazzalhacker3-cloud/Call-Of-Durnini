@@ -1,39 +1,8 @@
-// Durniti Panel — APK build. Page hook v4 (rewritten engine, same panel contract).
-// Part 1 page-hook.js (capture seams, ESP overlay, aimbot) runs FIRST so nothing on the page can
-// install ahead of it. Part 2 app-panel.js is unchanged.
-// language: JavaScript, file: page-hook.js, world: MAIN (injected), target: callofdurniti.com
-//
-// v3 -> v4: why the old hook could not work, and what replaced it
-//
-//  (1) DISCOVERY WAS THE SINGLE POINT OF FAILURE. v3 found the game by patching
-//      Function.prototype.bind and hoping a "controller" object (remotes / camera / tryFire) fell
-//      out of a React fiber or a canvas. That seam is on the guard's watchlist, it is invisible to
-//      every check, and when the bundle reshuffles its class names the panel simply says "waiting".
-//      v4 does not guess. It reads the two things the game cannot avoid publishing:
-//        - the wire:    WebSocket.prototype.send + the 'message' event (socket.io "42[...]" frames,
-//                       and the lane socket which sends the same framing on its own connection)
-//        - the renderer: the shipped three.js chunk, imported and duck-typed by
-//                       `prototype.updateMatrixWorld` (its export names are minified: `$t`, `is`, `sm`)
-//      Everything below — self pid, teams, positions, camera, skeleton — comes from those two.
-//
-//  (2) SELF ID WAS WRONG. v3 trusted `ctl.pid`. The wire tells us: the room event carries
-//      `["room", { ..., you: <pid> }]`, and the snapshot's per-socket block carries `tm` (team).
-//      Without a correct pid the overlay draws every box against the wrong reference — which is
-//      exactly the "ESP never paints / paints in the wrong place" report.
-//
-//  (3) HEADSHOTS. tryFire raycasts from the packet yaw/pitch. The rig's `mixamorigHead` origin is
-//      the jaw, so aiming at `y + 1.55` hits the neck. v4 reads the live skeleton (Head / HeadTop /
-//      Neck / Spine2 / Hips / hands / feet) and puts the shot between jaw and crown (`headHeight`).
-//
-//  (4) AMMO IS HOST-OWNED. `me.am` is the server's magazine; the client copy is cosmetic. The two
-//      ammo toggles are kept for the panel but they cannot create shots. That is measured, not
-//      guessed: the panel shows your number and the host's number side by side.
-//
-//  (5) GUARD. Exactly one browser native is patched (WebSocket.prototype.send, and it stringifies
-//      as [native code]). The three.js hook lands on a module class, not a browser native. On a
-//      `dguard` / `warn` / `kick` frame: aim stops on that frame, ESP dies after 6 s, the hook goes
-//      inert after 20 s. Phantom shots are the loudest aimbot signature there is; v4 never fires
-//      without input unless you explicitly leave "Auto-fire" on and a controller was found.
+// Durniti Panel — page hook v4. Part 1 of 2 (engine). Part 2 app-panel.js is the UI.
+// target: callofdurniti.com / play.callofdurniti.com
+// Wire seam: WebSocket.prototype.send + 'message'  ->  snapshots, room.you, teams, names, dguard
+// Renderer seam: shipped three.js chunk, duck-typed by prototype.updateMatrixWorld -> camera + rig bones
+// One patched native, no Function.prototype.*, no synthetic input. Phantom shots only with Auto-fire on.
 'use strict';
 
 (() => {
@@ -53,13 +22,13 @@
   const S = {
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
-      radar: true, tracers: false, teamCheck: true, espTest: true,
+      radar: true, tracers: false, teamCheck: true, espTest: false,
       aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.5,
       autoFire: true, fireRange: 90, aimOnFire: true, fireHold: 260,
-      infAmmo: false, noReload: false
+      infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
     stats: {
-      frames: 0, draws: 0, enemies: 0, hits: 0, heads: 0, shots: 0, locks: 0,
+      frames: 0, draws: 0, enemies: 0, hits: 0, heads: 0, shots: 0, locks: 0, comp: 0,
       hp: null, mhp: null, ammo: null, serverAmmo: null
     },
     source: '', snapReady: false, camReady: false, overlayOn: false,
@@ -197,10 +166,15 @@
     c.n++;
   }
 
+  // recoil: learned cells first, then a per-weapon default so "no recoil" works from shot one.
+  const RECOIL_DEF = [0.0072, 0.0080, 0.0090, 0.0075, 0.0110, 0.0060, 0.0105];   // ar br dmr lmg sg pistol rev
   function recoilOf(gun, idx) {
+    if (!S.settings.noRecoil) return { y: 0, p: 0 };
     const cell = S.recoil[gun | 0];
     const c = cell && cell[Math.min(4, idx | 0)];
-    return c && c.n >= 2 ? { y: c.y, p: c.p } : { y: 0, p: 0 };
+    if (c && c.n >= 2) return { y: c.y, p: c.p };
+    const k = 1 + Math.min(6, idx | 0) * 0.55;
+    return { y: 0.0009 * ((idx | 0) % 2 ? 1 : -1) * k, p: (RECOIL_DEF[gun | 0] || 0.0075) * k };
   }
 
   // a target we locked recently that just lost hp = a hit. If we were aiming at the skull and the
@@ -248,18 +222,25 @@
     if (arr[0] === 'act' && Array.isArray(arr[1]) && arr[1][0] === 'f') {
       const act = arr[1];
       S.stats.shots++;
-      const gun = act[1] | 0, yaw = +act[3], pitch = +act[4];
+      const gun = act[1] | 0;
+      let yaw = +act[3], pitch = +act[4];
       if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return str;
       const t = nowMs();
       S.shotIdx = (gun === S.lastGun && t - S.lastShotAt < 450) ? S.shotIdx + 1 : 0;
       S.lastGun = gun; S.lastShotAt = t;
-      if (!S.settings.aim || S.guard) return str;
-      const aim = aimFor(yaw, pitch, gun, S.shotIdx, true);
-      if (!aim) return str;
-      act[3] = r4(aim.yaw); act[4] = r4(aim.pitch);
-      S.stats.locks++;
-      S.targets.set(aim.pid, t);
-      S.lastShot = { at: t, eye: aim.eye, yaw: aim.yaw, pitch: aim.pitch, gun, idx: S.shotIdx, head: aim.head, pid: aim.pid };
+      if (S.guard || (!S.settings.aim && !S.settings.noRecoil)) return str;
+
+      const eye = eyePos();
+      let moved = false, pid = null, head = false;
+      if (S.settings.aim) {
+        const aim = aimFor(yaw, pitch, S.shotIdx);
+        if (aim) { yaw = aim.yaw; pitch = aim.pitch; pid = aim.pid; head = aim.head; moved = true; S.stats.locks++; S.targets.set(pid, t); }
+      }
+      const rc = recoilOf(gun, S.shotIdx);
+      if (rc.y || rc.p) { yaw -= rc.y; pitch = clamp(pitch - rc.p, -1.54, 1.54); moved = true; S.stats.comp++; }
+      if (!moved) return str;
+      act[3] = r4(yaw); act[4] = r4(pitch);
+      S.lastShot = { at: t, eye, yaw: r4(yaw), pitch: r4(pitch), gun, idx: S.shotIdx, head, pid };
       return '42' + JSON.stringify(arr);
     }
     return str;
@@ -407,7 +388,7 @@
         pid: row.pid, team: row.team, hp: row.hp,
         name: W.names.get(row.pid) || '#' + row.pid,
         x: row.x, y: row.y, z: row.z,
-        hx: ap.x, hy: ap.y, hz: ap.z, bone: ap.bone,
+        hx: ap.x, hy: ap.y, hz: ap.z, bone: ap.bone, vx: row.vx || 0, vz: row.vz || 0,
         cx: ap.x, cy: row.y + ((row.flags & FLAG.CROUCH) ? 1.30 : 1.85), cz: ap.z,
         rig
       });
@@ -416,7 +397,7 @@
   }
 
   // ============================================================ aim
-  function aimFor(baseYaw, basePitch, gun, idx, isShot) {
+  function aimFor(baseYaw, basePitch, idx) {
     if (!S.settings.aim || S.guard) return null;
     const eye = eyePos();
     const vb = viewBasis();
@@ -424,21 +405,21 @@
     const list = enemies();
     S.stats.enemies = list.length;
     let best = null, bestScore = Infinity;
+    const lead = S.settings.lead ? 0.085 : 0;
     for (const e of list) {
-      const d = Math.hypot(e.hx - eye[0], e.hy - eye[1], e.hz - eye[2]);
+      const tx = e.hx + e.vx * lead, tz = e.hz + e.vz * lead;
+      const d = Math.hypot(tx - eye[0], e.hy - eye[1], tz - eye[2]);
       if (!(d > 0.6) || d > S.settings.fireRange) continue;
       const pt = projectWith(vb, e.hx, e.hy, e.hz);
       if (!pt) continue;
       const off = Math.hypot(pt.x - cx, pt.y - cy);
       if (off > S.settings.aimFov) continue;
       const score = off + d * 0.5;
-      if (score < bestScore) { bestScore = score; best = { e, d, off }; }
+      if (score < bestScore) { bestScore = score; best = { e, d, off, tx, tz }; }
     }
     if (!best) return null;
-    const dx = best.e.hx - eye[0], dy = best.e.hy - eye[1], dz = best.e.hz - eye[2];
-    let wantYaw = Math.atan2(-dx, -dz), wantPitch = Math.atan2(dy, Math.hypot(dx, dz));
-    const rc = recoilOf(gun, idx);
-    wantYaw -= rc.y; wantPitch -= rc.p;
+    const dx = best.tx - eye[0], dy = best.e.hy - eye[1], dz = best.tz - eye[2];
+    const wantYaw = Math.atan2(-dx, -dz), wantPitch = Math.atan2(dy, Math.hypot(dx, dz));
     const k = clamp(S.settings.aimSmooth, 0.05, 1);
     const yaw = baseYaw + wrapPi(wantYaw - baseYaw) * k;
     const pitch = clamp(basePitch + (wantPitch - basePitch) * k, -1.54, 1.54);
@@ -593,7 +574,7 @@
         hp: st.hp, mhp: st.mhp, ammo: st.ammo, serverAmmo: st.serverAmmo,
         hits: st.hits, heads: st.heads, shots: st.shots, overlayOn: !!canvas && canvas.isConnected,
         draws: st.draws, frames: st.frames, team: W.team, firing: nowMs() - S.lastShotAt < 300,
-        locked: st.locks > 0 && nowMs() - S.lastShotAt < 2000, snapHz: W.snapHz, bones: R.bones.size
+        locked: st.locks > 0 && nowMs() - S.lastShotAt < 2000, snapHz: W.snapHz, bones: R.bones.size, comp: st.comp
       } }));
       const vb = viewBasis();
       const me = W.you >= 0 ? W.rows.get(W.you) : null;
@@ -635,13 +616,7 @@
 })();
 
 ;
-// Part 2 app-panel.js (touch panel UI, localStorage persistence)
-// language: JavaScript, file: app-panel.js, world: MAIN (injected by the patched APK)
-// Mobile panel UI for the APK build. Unlike the extension's content.js this runs in the PAGE
-// world (WebView.evaluateJavascript), so it must not use any chrome.* API: settings persist in
-// localStorage and the same window.postMessage protocol feeds page-hook.js.
-// Touch-first: draggable by the header, thumb-sized rows, and quick-action buttons because an
-// Android device has no F1-F5 keys.
+// Part 2 app-panel.js (touch UI, localStorage). Contract: postMessage settings in, durniti-telemetry out.
 'use strict';
 
 (() => {
@@ -652,10 +627,10 @@
   const S = {
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
-      radar: true, tracers: false, teamCheck: true, espTest: true,
+      radar: true, tracers: false, teamCheck: true, espTest: false,
       aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.5,
       autoFire: true, fireRange: 90, aimOnFire: true, fireHold: 260,
-      infAmmo: false, noReload: false
+      infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
     tele: {}
   };
@@ -703,6 +678,7 @@
       ['dist', 'Distance'], ['skeleton', 'Skeleton'], ['radar', 'Radar'], ['teamCheck', 'Hide mates'], ['espTest', 'Self-test tag']]],
     ['AIMBOT', [['aim', 'Aimbot (head)'], ['aimHead', 'Skull, not chest'], ['autoFire', 'Auto-fire'],
       ['aimOnFire', 'Lock only while firing']]],
+    ['RECOIL', [['noRecoil', 'No recoil'], ['lead', 'Lead moving targets']]],
     ['AMMO', [['infAmmo', 'Pin magazine'], ['noReload', 'No reload']]]
   ];
   const SL = [
@@ -715,7 +691,7 @@
 
   const el = document.createElement('div');
   el.id = 'dvp';
-  let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>PANEL v3.3</em><span id="dvp-min">—</span></div>
+  let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>v4</em><span id="dvp-min">—</span></div>
    <div id="dvp-b"><div class="st"><span>hook <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span id="dvp-lock">idle</span></div>
    <div class="st"><span>hp <b id="dvp-hp">—</b></span><span>ammo <b id="dvp-am">—</b></span><span>host <b id="dvp-sa">—</b></span></div>
    <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>draws <b id="dvp-dr">0</b></span></div>`;
@@ -729,7 +705,7 @@
     html += `<div><span style="color:#9fd9bf">${label} <b id="v-${k}">${fmt(val)}</b></span>
       <input type="range" data-s="${k}" min="${mn}" max="${mx}" step="${st}" value="${val}"></div>`;
   }
-  html += `<div class="q"><button data-q="aim">AIM</button><button data-q="esp">ESP</button><button data-q="infAmmo">∞</button></div>
+  html += `<div class="q"><button data-q="aim">AIM</button><button data-q="esp">ESP</button><button data-q="noRecoil">NR</button></div>
    <div class="n" id="dvp-note"></div>
    <div class="n">Aim height 0% = jaw bone, 55% = skull centre (headshot), 100% = crown. Ammo pin is
      client-side only: if <b>host</b> drops to 0 and kills stop, the server is validating.</div>
@@ -823,10 +799,10 @@
     lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';
     el.querySelectorAll('[data-q]').forEach((b) => b.__sync && b.__sync());
     const note = el.querySelector('#dvp-note');
-    if (!d.snapReady) note.innerHTML = 'Waiting for the match — hook scans every 0.4s once a round is running.';
-    else if (!d.overlayOn) note.innerHTML = '<span class="w">Overlay detached from the DOM — the game replaced it.</span>';
-    else if (!d.draws) note.innerHTML = '<span class="w">Overlay attached but nothing drawn — ESP off or no live enemies.</span>';
-    else note.innerHTML = '';
+    if (!d.snapReady) note.textContent = 'waiting';
+    else if (!d.overlayOn) note.innerHTML = '<span class="w">overlay gone</span>';
+    else if (!d.draws) note.innerHTML = '<span class="w">no draw</span>';
+    else note.textContent = '';
   });
 
   push();

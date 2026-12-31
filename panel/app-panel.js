@@ -1,10 +1,4 @@
-// Part 2 app-panel.js (touch panel UI, localStorage persistence)
-// language: JavaScript, file: app-panel.js, world: MAIN (injected by the patched APK)
-// Mobile panel UI for the APK build. Unlike the extension's content.js this runs in the PAGE
-// world (WebView.evaluateJavascript), so it must not use any chrome.* API: settings persist in
-// localStorage and the same window.postMessage protocol feeds page-hook.js.
-// Touch-first: draggable by the header, thumb-sized rows, and quick-action buttons because an
-// Android device has no F1-F5 keys.
+// Part 2 app-panel.js (touch UI, localStorage). Contract: postMessage settings in, durniti-telemetry out.
 'use strict';
 
 (() => {
@@ -15,10 +9,10 @@
   const S = {
     settings: {
       esp: true, box: true, skeleton: false, health: true, name: true, dist: true,
-      radar: true, tracers: false, teamCheck: true, espTest: true,
+      radar: true, tracers: false, teamCheck: true, espTest: false,
       aim: false, aimHead: true, headHeight: 0.55, aimFov: 180, aimSmooth: 0.5,
       autoFire: true, fireRange: 90, aimOnFire: true, fireHold: 260,
-      infAmmo: false, noReload: false
+      infAmmo: false, noReload: false, noRecoil: true, lead: true
     },
     tele: {}
   };
@@ -66,6 +60,7 @@
       ['dist', 'Distance'], ['skeleton', 'Skeleton'], ['radar', 'Radar'], ['teamCheck', 'Hide mates'], ['espTest', 'Self-test tag']]],
     ['AIMBOT', [['aim', 'Aimbot (head)'], ['aimHead', 'Skull, not chest'], ['autoFire', 'Auto-fire'],
       ['aimOnFire', 'Lock only while firing']]],
+    ['RECOIL', [['noRecoil', 'No recoil'], ['lead', 'Lead moving targets']]],
     ['AMMO', [['infAmmo', 'Pin magazine'], ['noReload', 'No reload']]]
   ];
   const SL = [
@@ -78,7 +73,7 @@
 
   const el = document.createElement('div');
   el.id = 'dvp';
-  let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>PANEL v3.3</em><span id="dvp-min">—</span></div>
+  let html = `<div id="dvp-h"><span id="dvp-dot"></span><b>DURNITI</b><em>v4</em><span id="dvp-min">—</span></div>
    <div id="dvp-b"><div class="st"><span>hook <b id="dvp-src">—</b></span><span>en <b id="dvp-en">0</b></span><span id="dvp-lock">idle</span></div>
    <div class="st"><span>hp <b id="dvp-hp">—</b></span><span>ammo <b id="dvp-am">—</b></span><span>host <b id="dvp-sa">—</b></span></div>
    <div class="st"><span>shots <b id="dvp-sh">0</b></span><span>heads <b id="dvp-hd">0</b></span><span>draws <b id="dvp-dr">0</b></span></div>`;
@@ -92,7 +87,7 @@
     html += `<div><span style="color:#9fd9bf">${label} <b id="v-${k}">${fmt(val)}</b></span>
       <input type="range" data-s="${k}" min="${mn}" max="${mx}" step="${st}" value="${val}"></div>`;
   }
-  html += `<div class="q"><button data-q="aim">AIM</button><button data-q="esp">ESP</button><button data-q="infAmmo">∞</button></div>
+  html += `<div class="q"><button data-q="aim">AIM</button><button data-q="esp">ESP</button><button data-q="noRecoil">NR</button></div>
    <div class="n" id="dvp-note"></div>
    <div class="n">Aim height 0% = jaw bone, 55% = skull centre (headshot), 100% = crown. Ammo pin is
      client-side only: if <b>host</b> drops to 0 and kills stop, the server is validating.</div>
@@ -186,10 +181,10 @@
     lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';
     el.querySelectorAll('[data-q]').forEach((b) => b.__sync && b.__sync());
     const note = el.querySelector('#dvp-note');
-    if (!d.snapReady) note.innerHTML = 'Waiting for the match — hook scans every 0.4s once a round is running.';
-    else if (!d.overlayOn) note.innerHTML = '<span class="w">Overlay detached from the DOM — the game replaced it.</span>';
-    else if (!d.draws) note.innerHTML = '<span class="w">Overlay attached but nothing drawn — ESP off or no live enemies.</span>';
-    else note.innerHTML = '';
+    if (!d.snapReady) note.textContent = 'waiting';
+    else if (!d.overlayOn) note.innerHTML = '<span class="w">overlay gone</span>';
+    else if (!d.draws) note.innerHTML = '<span class="w">no draw</span>';
+    else note.textContent = '';
   });
 
   push();
