@@ -1,0 +1,41 @@
+name: Build EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "pc-app/**"
+      - ".github/workflows/build-exe.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build portable EXE
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: pc-app
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build EXE
+        run: npx electron-builder --win portable --publish never
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: call-of-durniti-hack-exe
+          path: pc-app/dist/*.exe
+          if-no-files-found: error

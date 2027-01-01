@@ -1,0 +1,38 @@
+{
+  "name": "call-of-durniti-hack",
+  "version": "1.0.0",
+  "description": "Call of Durniti Hack - PC launcher: game loads first, panel injected after load",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win portable --publish never"
+  },
+  "devDependencies": {
+    "electron": "^31.7.0",
+    "electron-builder": "^24.13.3"
+  },
+  "build": {
+    "appId": "com.durniti.hack",
+    "productName": "Call of Durniti Hack",
+    "copyright": "Call of Durniti Hack",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "panel-script.js",
+      "package.json",
+      "build/icon.png"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "Call of Durniti Hack.exe"
+    }
+  }
+}
