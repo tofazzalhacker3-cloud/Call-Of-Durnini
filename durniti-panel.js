@@ -1,5 +1,4 @@
-// Durniti Panel — Silent Aim build. Part 1 of 2 (engine). Part 2 app-panel.js is the UI.
-// Silent Aim rewrites only the outbound fire vector; view/camera/movement stay genuine.
+// Durniti Panel — page hook v4. Part 1 of 2 (engine). Part 2 app-panel.js is the UI.
 // target: callofdurniti.com / play.callofdurniti.com
 // Wire seam: WebSocket.prototype.send + 'message'  ->  snapshots, room.you, teams, names, dguard
 // Renderer seam: shipped three.js chunk, duck-typed by prototype.updateMatrixWorld -> camera + rig bones
@@ -32,10 +31,7 @@
       aim: true, aimHead: true, anyAimHead: true, headBias: 0.18, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
       autoKill: true, autoKillRate: 130, fireLock: true,
-      noRecoil: true, lead: true,
-      silent: false, silentFov: 120, silentRange: 260, chestRate: 0,
-      silentOnFire: true, silentScreen: true, silentMaxDelta: 45, silentJitter: 0, silentMiss: 0,
-      __v: 19
+      noRecoil: true, lead: true, __v: 18
     },
     stats: {
       frames: 0, draws: 0, enemies: 0, hits: 0, heads: 0, shots: 0, locks: 0, comp: 0,
@@ -49,8 +45,7 @@
     lastAs: null, lastAm: null, fireSrc: 'none', reason: 'standby', teamGuess: false, eye: [0, 1.55, 0], types: {},
     targets: new Map(),         // pid -> last time we locked it (for hit inference)
     stick: { pid: null, until: 0 }, vel: new Map(), lastAimCall: 0,
-    inSeen: 0, actSeen: 0, snapAt: 0, lastAimAt: 0, lastAimPid: null,
-    silentReason: 'standby', silentLastPid: null, silentDelta: 0
+    inSeen: 0, actSeen: 0, snapAt: 0, lastAimAt: 0, lastAimPid: null
   };
 
   // wire model
@@ -266,10 +261,10 @@
       // the view is snapped while the trigger is down (so the crosshair really moves), and the
       // accumulated recoil is subtracted from every input until it decays - that is "no recoil".
       const firing = nowMs() - S.lastShotAt < Math.max(160, S.settings.fireHold);
-      const wantAim = S.settings.aim && !S.settings.silent;   // silent mode never touches view/input frames
+      const wantAim = S.settings.aim;          // one switch: the lock lives inside the aimbot
       S.lastIn = { p: p.slice(), at: nowMs() };
       S.seqOut = Math.max(S.seqOut || 0, p[0] | 0);
-      const wantComp = S.settings.noRecoil && S.compHold > 0 && !S.settings.silent;
+      const wantComp = S.settings.noRecoil && S.compHold > 0;
       if (!wantAim && !wantComp) return str;
       let ny = yaw, np = pitch, did = false;
       if (wantAim) {
@@ -308,12 +303,7 @@
       const t = nowMs();
       S.shotIdx = (gun === S.lastGun && t - S.lastShotAt < 450) ? S.shotIdx + 1 : 0;
       S.lastGun = gun; S.lastShotAt = t;
-      if (S.guard) return str;
-      if (S.settings.silent) {
-        silentFire(act, yaw, pitch, gun, t);
-        return repack(arr);
-      }
-      if (!S.settings.aim && !S.settings.noRecoil && !S.settings.fireLock) return str;
+      if (S.guard || (!S.settings.aim && !S.settings.noRecoil && !S.settings.fireLock)) return str;
 
       const eye = eyePos();
       let moved = false, pid = null, head = false;
@@ -343,524 +333,6 @@
     return str;
   }
   const r4 = v => Math.round(v * 1e4) / 1e4;
-  // ---- Silent Aim core (from silent-aim.js) ----
-  const SA = (function () {
-  'use strict';
-
-  const D2R = Math.PI / 180, R2D = 180 / Math.PI;
-  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
-  const wrapPi = a => { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
-  const r4 = v => Math.round(v * 1e4) / 1e4;
-  const nowMs = () => performance.now();
-  const FLAG = { DEAD: 8, CROUCH: 2, KNOCKED: 0 }; // KNOCKED is game-specific, 0 = no separate bit on this wire
-  const JAW_STAND = 1.50, JAW_CROUCH = 0.95, SKULL = 0.22;
-
-  const DEFAULT_CONFIG = {
-    enabled: false,
-    aimOnFire: true,            // true: resolve a fresh target at the fire event; false: use cached tick target
-    headLock: true,             // true: skull point; false: interpolated chest/head point
-    chestRate: 0,               // 0..100, percentage toward chest (0 = head, 100 = chest)
-    aimFov: 120,                // screen pixels from screen center; 0 or >= 360 disables the FOV circle
-    aimDistance: 260,           // world units (meters)
-    ignoreKnocked: true,
-    targetSelection: 'screen',  // "screen" | "world"
-    updateIntervalMs: 2,
-    // wire-layer additions
-    fovDegFallback: 35,         // angular cone used when no exact camera projection is available
-    maxSilentDeltaDeg: 45,      // clamp between player's fire vector and silent vector (plausibility)
-    jitterDeg: 0,               // optional humanisation on the fire vector
-    missRate: 0,                // 0..1 chance to leave the fire vector untouched
-    recoilComp: true,           // apply recoil compensation to the fire packet only
-    respectGuard: true
-  };
-
-  // --------------------------------------------------------------------------- entity providers
-  // Every provider returns the same normalised Entity shape:
-  // { pid, x, y, z, yaw, pitch, hp, flags, team, vx, vz, head:Vec3, chest:Vec3, rig }
-  class EntityProvider {
-    getEnemies() { return []; }
-  }
-
-  // JS heap provider — the shipping game's snapshot rows: W.rows (Map<pid, row>).
-  // row = { pid, x, y, z, yaw, pitch, hp, flags, team, vx, vz }
-  class SnapshotEntityProvider extends EntityProvider {
-    constructor(getRows, options = {}) {
-      super();
-      this.getRows = getRows;
-      this.selfPid = options.selfPid || (() => -1);
-      this.mySide = options.mySide || (() => '');
-      this.sideOf = options.sideOf || (row => (row.team >= 0 ? 't' + row.team : ''));
-      this.teamCheck = options.teamCheck !== false;
-      this.rigFor = options.rigFor || (() => null);
-      this.velOf = options.velOf || (row => ({ x: row.vx || 0, z: row.vz || 0 }));
-      this.names = options.names || null;
-    }
-    getEnemies() {
-      const rows = this.getRows();
-      if (!rows) return [];
-      const out = [], self = this.selfPid(), side = this.mySide();
-      const iter = rows instanceof Map ? rows.values() : Array.isArray(rows) ? rows : [];
-      for (const row of iter) {
-        if (!row || row.pid === self) continue;
-        if (row.flags & FLAG.DEAD) continue;
-        if (this.teamCheck && side) {
-          const s = this.sideOf(row);
-          if (s && s === side) continue;
-        }
-        const rig = this.rigFor(row);
-        const crouch = !!(row.flags & FLAG.CROUCH);
-        const jawY = row.y + (crouch ? JAW_CROUCH : JAW_STAND);
-        const head = rig && rig[1]
-          ? (() => {
-              const jaw = rig[1], crown = rig[2];
-              const hh = 0.55;
-              return crown && crown.y > jaw.y + 0.02
-                ? { x: jaw.x + (crown.x - jaw.x) * hh, y: jaw.y + (crown.y - jaw.y) * hh, z: jaw.z + (crown.z - jaw.z) * hh, bone: true }
-                : { x: jaw.x, y: jaw.y + SKULL * hh, z: jaw.z, bone: true };
-            })()
-          : { x: row.x, y: jawY + SKULL * 0.55, z: row.z, bone: false };
-        const chest = rig && (rig[4] || rig[3])
-          ? { x: (rig[4] || rig[3]).x, y: (rig[4] || rig[3]).y, z: (rig[4] || rig[3]).z, bone: true }
-          : { x: row.x, y: row.y + (crouch ? 1.05 : 1.30), z: row.z, bone: false };
-        const v = this.velOf(row);
-        out.push({
-          pid: row.pid, x: row.x, y: row.y, z: row.z,
-          yaw: row.yaw || 0, pitch: row.pitch || 0,
-          hp: row.hp, flags: row.flags || 0, team: row.team ?? -1,
-          vx: v.x, vz: v.z, head, chest, rig,
-          name: this.names ? (this.names.get(row.pid) || '#' + row.pid) : '#' + row.pid
-        });
-      }
-      return out;
-    }
-  }
-
-  // WASM linear memory provider: fixed-stride C/C++ struct array.
-  // offsets are byte offsets inside each stride; types select the DataView reader.
-  class WasmMemoryEntityProvider extends EntityProvider {
-    constructor(spec) {
-      super();
-      this.spec = spec;
-      this.offsets = Object.assign({ pid: 0, x: 4, y: 8, z: 12, hp: 16, flags: 20, team: 24 }, spec.offsets || {});
-      this.types = Object.assign({ pid: 'i32', x: 'f32', y: 'f32', z: 'f32', hp: 'f32', flags: 'i32', team: 'i32' }, spec.types || {});
-      this.stride = spec.stride || 64;
-      this.count = spec.count || 0;
-      this.countPtr = spec.countPtr ?? -1;
-      this.basePtr = spec.basePtr || 0;
-      this.selfPid = spec.selfPid || (() => -1);
-    }
-    read(dv, ptr, type) {
-      switch (type) {
-        case 'f32': return dv.getFloat32(ptr, true);
-        case 'f64': return dv.getFloat64(ptr, true);
-        case 'i32': return dv.getInt32(ptr, true);
-        case 'u32': return dv.getUint32(ptr, true);
-        case 'u16': return dv.getUint16(ptr, true);
-        case 'u8': return dv.getUint8(ptr);
-        default: return 0;
-      }
-    }
-    getEnemies() {
-      const memory = typeof this.spec.getMemory === 'function' ? this.spec.getMemory() : this.spec.memory;
-      if (!memory || !memory.buffer) return [];
-      const dv = new DataView(memory.buffer);
-      const count = this.countPtr >= 0 ? dv.getInt32(this.countPtr, true) : this.count;
-      const self = this.selfPid();
-      const out = [];
-      for (let i = 0; i < Math.min(count, 4096); i++) {
-        const base = this.basePtr + i * this.stride;
-        if (base + this.stride > dv.byteLength) break;
-        const o = this.offsets, ty = this.types;
-        const pid = this.read(dv, base + o.pid, ty.pid) | 0;
-        if (!pid || pid === self) continue;
-        const flags = this.read(dv, base + o.flags, ty.flags) | 0;
-        if (flags & FLAG.DEAD) continue;
-        const x = this.read(dv, base + o.x, ty.x);
-        const y = this.read(dv, base + o.y, ty.y);
-        const z = this.read(dv, base + o.z, ty.z);
-        const hp = this.read(dv, base + o.hp, ty.hp);
-        const team = this.read(dv, base + o.team, ty.team) | 0;
-        const crouch = !!(flags & FLAG.CROUCH);
-        out.push({
-          pid, x, y, z, hp, flags, team, yaw: 0, pitch: 0, vx: 0, vz: 0, rig: null,
-          head: { x, y: y + (crouch ? JAW_CROUCH : JAW_STAND) + SKULL * 0.55, z, bone: false },
-          chest: { x, y: y + (crouch ? 1.05 : 1.30), z, bone: false },
-          name: '#' + pid
-        });
-      }
-      return out;
-    }
-  }
-
-  // Unity WebGL (IL2CPP) Dictionary<int,Entity> reader.
-  // Entry layout: int hashCode (occupied when >= 0), int next, TKey key, TValue value.
-  // Entries array pointer and capacity are re-read on every call because the dictionary can resize.
-  class UnityWebGLDictionaryProvider extends EntityProvider {
-    constructor(spec) {
-      super();
-      this.spec = spec;
-      this.entrySize = spec.entrySize || 32;
-      this.hashCodeOffset = spec.hashCodeOffset ?? 0;
-      this.entryValueOffset = spec.entryValueOffset ?? 16;
-      this.valueOffsets = Object.assign({ x: 0, y: 4, z: 8, hp: 12, flags: 16, team: 20 }, spec.valueOffsets || {});
-      this.valueTypes = Object.assign({ x: 'f32', y: 'f32', z: 'f32', hp: 'f32', flags: 'i32', team: 'i32' }, spec.valueTypes || {});
-      this.selfPid = spec.selfPid || (() => -1);
-    }
-    read(dv, ptr, type) {
-      if (type === 'f32') return dv.getFloat32(ptr, true);
-      if (type === 'f64') return dv.getFloat64(ptr, true);
-      if (type === 'u32') return dv.getUint32(ptr, true);
-      return dv.getInt32(ptr, true);
-    }
-    getEnemies() {
-      const heap = typeof this.spec.getHeap === 'function' ? this.spec.getHeap() : this.spec.heap;
-      if (!heap || !heap.buffer) return [];
-      const dv = new DataView(heap.buffer, heap.byteOffset || 0, heap.byteLength);
-      const capacity = typeof this.spec.getCapacity === 'function'
-        ? this.spec.getCapacity(dv)
-        : (this.spec.capacityPtr >= 0 ? dv.getInt32(this.spec.capacityPtr, true) : this.spec.capacity || 0);
-      const entriesPtr = typeof this.spec.getEntriesPtr === 'function'
-        ? this.spec.getEntriesPtr(dv)
-        : (this.spec.entriesPtr || 0);
-      if (!entriesPtr || capacity <= 0) return [];
-      const self = this.selfPid(), out = [];
-      const vo = this.valueOffsets, vt = this.valueTypes;
-      for (let i = 0; i < Math.min(capacity, 4096); i++) {
-        const entry = entriesPtr + i * this.entrySize;
-        if (entry + this.entrySize > dv.byteLength) break;
-        if (dv.getInt32(entry + this.hashCodeOffset, true) < 0) continue; // free slot
-        const pid = this.spec.pidFromEntry ? this.spec.pidFromEntry(dv, entry) : (i + 1);
-        if (!pid || pid === self) continue;
-        const val = entry + this.entryValueOffset;
-        const flags = this.read(dv, val + vo.flags, vt.flags) | 0;
-        if (flags & FLAG.DEAD) continue;
-        const x = this.read(dv, val + vo.x, vt.x);
-        const y = this.read(dv, val + vo.y, vt.y);
-        const z = this.read(dv, val + vo.z, vt.z);
-        const hp = this.read(dv, val + vo.hp, vt.hp);
-        const team = this.read(dv, val + vo.team, vt.team) | 0;
-        const crouch = !!(flags & FLAG.CROUCH);
-        out.push({
-          pid, x, y, z, hp, flags, team, yaw: 0, pitch: 0, vx: 0, vz: 0, rig: null,
-          head: { x, y: y + (crouch ? JAW_CROUCH : JAW_STAND) + SKULL * 0.55, z, bone: false },
-          chest: { x, y: y + (crouch ? 1.05 : 1.30), z, bone: false },
-          name: '#' + pid
-        });
-      }
-      return out;
-    }
-  }
-
-  // Optional registry for WebAssembly.Memory instances. Off by default: hooking WebAssembly.Memory
-  // adds a native-surface patch that client guards can see.
-  function installWasmMemoryRegistry() {
-    const registry = [];
-    const NativeMemory = WebAssembly.Memory;
-    const Wrapped = function (...args) {
-      const mem = new NativeMemory(...args);
-      registry.push(mem);
-      return mem;
-    };
-    Wrapped.prototype = NativeMemory.prototype;
-    WebAssembly.Memory = Wrapped;
-    return {
-      registry,
-      latest: () => registry.length ? registry[registry.length - 1] : null,
-      uninstall: () => { WebAssembly.Memory = NativeMemory; }
-    };
-  }
-
-  // --------------------------------------------------------------------------- aim point
-  function computeAimPoint(enemy, headLock, chestRate) {
-    const head = enemy.head || { x: enemy.x, y: enemy.y + JAW_STAND + SKULL * 0.55, z: enemy.z };
-    const chest = enemy.chest || { x: enemy.x, y: enemy.y + 1.30, z: enemy.z };
-    if (headLock) return { x: head.x, y: head.y, z: head.z, bone: !!head.bone };
-    const t = clamp(Number(chestRate) || 0, 0, 100) / 100; // 0 = head, 100 = chest
-    return {
-      x: head.x + (chest.x - head.x) * t,
-      y: head.y + (chest.y - head.y) * t,
-      z: head.z + (chest.z - head.z) * t,
-      bone: !!head.bone && t < 0.5
-    };
-  }
-
-  // --------------------------------------------------------------------------- SilentAim
-  class SilentAim {
-    constructor(gameManager, config = {}) {
-      this.gm = gameManager;
-      this.config = Object.assign({}, DEFAULT_CONFIG, config);
-      this.provider = gameManager.getEnemies || gameManager.entityProvider || new EntityProvider();
-      this.cached = null;
-      this.cachedAt = 0;
-      this.timer = null;
-      this.unsubFire = null;
-      this.running = false;
-      this.stats = { ticks: 0, shots: 0, rewrites: 0, fovRejects: 0, offscreenRejects: 0, rangeRejects: 0, clampHits: 0 };
-      this.stick = { pid: null, until: 0 };
-      this.lastBase = null;
-    }
-
-    configure(patch) {
-      if (!patch || typeof patch !== 'object') return;
-      Object.assign(this.config, patch);
-      if (patch.targetSelection !== undefined && patch.targetSelection !== 'world') this.config.targetSelection = 'screen';
-      this.cachedAt = 0;
-    }
-
-    // Background target refresh at updateIntervalMs. Does not move anything in the game.
-    run() {
-      if (this.running) return;
-      this.running = true;
-      const tick = () => {
-        if (!this.running) return;
-        this.stats.ticks++;
-        this.resolveTarget(false);
-      };
-      tick();
-      this.timer = setInterval(tick, clamp(this.config.updateIntervalMs | 0, 1, 100));
-      if (typeof this.gm.onFire === 'function') {
-        this.unsubFire = this.gm.onFire(act => this.onFirePacket(act));
-      }
-    }
-
-    stop() {
-      this.running = false;
-      if (this.timer !== null) { clearInterval(this.timer); this.timer = null; }
-      if (typeof this.unsubFire === 'function') { try { this.unsubFire(); } catch (e) {} this.unsubFire = null; }
-    }
-
-    destroy() {
-      this.stop();
-      this.cached = null;
-      this.stick.pid = null;
-      this.lastBase = null;
-      this.gm = null;
-      this.provider = null;
-    }
-
-    isActive() {
-      return !!(this.gm && this.config.enabled &&
-        (!this.config.respectGuard || !this.gm.isGuardActive || !this.gm.isGuardActive()));
-    }
-
-    // Filter + rank all enemies. exact projection handles on-screen and the pixel FOV circle;
-    // when no camera is available an angular cone around the live view direction is used instead.
-    resolveTarget(force = false) {
-      if (!this.gm || !this.isActive()) { this.cached = null; return null; }
-      const t = nowMs();
-      if (!force && this.cached && t - this.cachedAt < this.config.updateIntervalMs) return this.cached;
-      this.cachedAt = t;
-
-      const eyeArr = this.gm.getSelfEye ? this.gm.getSelfEye() : [0, 1.55, 0];
-      const eye = { x: eyeArr[0], y: eyeArr[1], z: eyeArr[2] };
-      const vb = this.gm.getViewBasis ? this.gm.getViewBasis() : null;
-      const exact = !!(vb && vb.exact && typeof this.gm.project === 'function');
-      const list = typeof this.provider === 'function' ? this.provider() : this.provider.getEnemies();
-      const cfg = this.config;
-      const fovPx = cfg.aimFov, useFovPx = exact && fovPx > 0 && fovPx < 360;
-      const stickPid = this.stick.until > t ? this.stick.pid : null;
-      let best = null, bestScore = Infinity;
-
-      for (const e of list) {
-        if (!e || !Number.isFinite(e.x) || !Number.isFinite(e.y) || !Number.isFinite(e.z)) continue;
-        if (cfg.ignoreKnocked && ((e.flags & FLAG.KNOCKED) || (Number.isFinite(e.hp) && e.hp <= 0))) continue;
-        const ap = computeAimPoint(e, cfg.headLock, cfg.chestRate);
-        const dx = ap.x - eye.x, dy = ap.y - eye.y, dz = ap.z - eye.z;
-        const d = Math.hypot(dx, dy, dz);
-        if (d < 0.6 || d > cfg.aimDistance) { this.stats.rangeRejects++; continue; }
-
-        let score, offDeg = 0, sx = 0, sy = 0;
-        if (exact) {
-          const p = this.gm.project(ap.x, ap.y, ap.z);
-          if (!p || p.x < 0 || p.x > vb.w || p.y < 0 || p.y > vb.h) { this.stats.offscreenRejects++; continue; }
-          sx = Math.abs(p.x - vb.w / 2);
-          sy = Math.abs(p.y - vb.h / 2);
-          const screenDist = Math.hypot(sx, sy);
-          if (useFovPx && screenDist > fovPx) { this.stats.fovRejects++; continue; }
-          offDeg = vb.fwd
-            ? Math.acos(clamp((vb.fwd[0] * dx + vb.fwd[1] * dy + vb.fwd[2] * dz) / d, -1, 1)) * R2D
-            : 0;
-          score = cfg.targetSelection === 'world' ? d : screenDist;
-        } else {
-          const fwd = vb && vb.fwd ? vb.fwd : [-Math.sin((vb && vb.yaw) || 0), 0, -Math.cos((vb && vb.yaw) || 0)];
-          offDeg = Math.acos(clamp((fwd[0] * dx + fwd[1] * dy + fwd[2] * dz) / d, -1, 1)) * R2D;
-          if (offDeg > cfg.fovDegFallback) { this.stats.fovRejects++; continue; }
-          score = cfg.targetSelection === 'world' ? d : offDeg;
-        }
-        if (e.pid === stickPid) score -= cfg.targetSelection === 'world' ? 4 : 12;
-        if (Number.isFinite(e.hp) && e.hp < 45) score -= 2;
-        if (score < bestScore) {
-          bestScore = score;
-          best = {
-            pid: e.pid, dist: d, offDeg, sx, sy,
-            point: ap, head: cfg.headLock || cfg.chestRate < 50,
-            vx: e.vx || 0, vz: e.vz || 0, hp: e.hp
-          };
-        }
-      }
-      this.cached = best;
-      if (best) { this.stick.pid = best.pid; this.stick.until = t + 400; }
-      else this.stick.pid = null;
-      return best;
-    }
-
-    // yaw/pitch in the game's convention: fwd = (-sin yaw cos pitch, sin pitch, -cos yaw cos pitch)
-    static vectorToAngles(origin, point) {
-      const dx = point.x - origin.x, dy = point.y - origin.y, dz = point.z - origin.z;
-      const flat = Math.hypot(dx, dz);
-      return { yaw: Math.atan2(-dx, -dz), pitch: Math.atan2(dy, Math.max(1e-6, flat)) };
-    }
-
-    // Called on every outbound ["act",["f",slot,alt,yaw,pitch,seq]].
-    // Returns metadata; mutates act[3] and act[4] only.
-    onFirePacket(act) {
-      this.stats.shots++;
-      if (!Array.isArray(act) || act.length < 5 || !this.isActive()) return { rewritten: false, reason: 'inactive' };
-      const cfg = this.config;
-      const baseYaw = +act[3], basePitch = +act[4];
-      if (!Number.isFinite(baseYaw) || !Number.isFinite(basePitch)) return { rewritten: false, reason: 'bad base' };
-      if (cfg.missRate > 0 && Math.random() < cfg.missRate) return { rewritten: false, reason: 'miss profile' };
-
-      const target = this.resolveTarget(cfg.aimOnFire);
-      if (!target) return { rewritten: false, reason: 'no target' };
-
-      const eyeArr = this.gm.getSelfEye ? this.gm.getSelfEye() : [0, 1.55, 0];
-      const origin = { x: eyeArr[0], y: eyeArr[1], z: eyeArr[2] };
-      const point = { x: target.point.x, y: target.point.y, z: target.point.z };
-
-      // optional lead: distance / bullet speed, capped, only on moving targets
-      let lead = 0;
-      const speed = Math.hypot(target.vx, target.vz);
-      if (this.gm.lead !== false && speed > 1.2) {
-        lead = clamp(target.dist / 340, 0, 0.22);
-        point.x += target.vx * lead;
-        point.z += target.vz * lead;
-      }
-
-      let a = SilentAim.vectorToAngles(origin, point);
-      let delta = wrapPi(a.yaw - baseYaw);
-      let clamped = false;
-      const maxD = clamp(cfg.maxSilentDeltaDeg, 1, 180) * D2R;
-      if (Math.abs(delta) > maxD) { delta = Math.sign(delta) * maxD; a.yaw = baseYaw + delta; clamped = true; }
-      if (cfg.jitterDeg > 0) {
-        const j = cfg.jitterDeg * D2R;
-        a.yaw += (Math.random() * 2 - 1) * j;
-        a.pitch += (Math.random() * 2 - 1) * j;
-      }
-      if (cfg.recoilComp && this.gm.getRecoil) {
-        const rc = this.gm.getRecoil(this.gm.getWeaponSlot ? this.gm.getWeaponSlot() : (act[1] | 0),
-                                     this.gm.getShotIndex ? this.gm.getShotIndex() : 0);
-        if (rc) { a.yaw -= rc.y; a.pitch -= rc.p; }
-      }
-      this.lastBase = { yaw: baseYaw, pitch: basePitch };
-      act[3] = r4(a.yaw);
-      act[4] = r4(clamp(a.pitch, -1.54, 1.54));
-      this.stats.rewrites++;
-      if (clamped) this.stats.clampHits++;
-      return {
-        rewritten: true, pid: target.pid, head: target.head, dist: target.dist,
-        deltaDeg: Math.abs(wrapPi(act[3] - baseYaw)) * R2D, clamped,
-        yaw: act[3], pitch: act[4]
-      };
-    }
-  }
-
-
-  return {
-    DEFAULT_CONFIG, FLAG, EntityProvider, SnapshotEntityProvider,
-    WasmMemoryEntityProvider, UnityWebGLDictionaryProvider,
-    installWasmMemoryRegistry, computeAimPoint, SilentAim
-  };
-  })();
-
-  // ---- Silent Aim wire adapter ----
-  // The game's server raycasts from ["act",["f",slot,alt,yaw,pitch,seq]], while ["in"] drives the
-  // visible view. Silent Aim therefore touches act[3]/act[4] only: no camera lock, no ctl write,
-  // no "in" rewrite, no recoil carry into the input stream, no phantom fire.
-  const silentCfg = {
-    enabled: false, aimOnFire: true, headLock: true, chestRate: 0,
-    aimFov: 120, aimDistance: 260, ignoreKnocked: true,
-    targetSelection: 'screen', updateIntervalMs: 2,
-    fovDegFallback: 35, maxSilentDeltaDeg: 45, jitterDeg: 0, missRate: 0,
-    recoilComp: true, respectGuard: true
-  };
-  const silentProvider = new SA.SnapshotEntityProvider(() => W.rows, {
-    selfPid: () => W.you,
-    mySide: () => mySide(),
-    sideOf: (row) => sideOf(row),
-    teamCheck: true,
-    rigFor: (row) => rigFor(row),
-    velOf: (row) => velOf(row.pid, row.vx || 0, row.vz || 0),
-    names: W.names
-  });
-  let silentVbAt = 0, silentVb = null;
-  const silentAim = new SA.SilentAim({
-    entityProvider: silentProvider,
-    getViewBasis: () => {
-      const t = nowMs();
-      if (!silentVb || t - silentVbAt > 16) {
-        const vb = viewBasis();
-        const me = W.you >= 0 ? W.rows.get(W.you) : null;
-        const yaw = S.lastIn ? (+S.lastIn.p[3] || 0) : (me ? me.yaw : 0);
-        const pitch = S.lastIn ? (+S.lastIn.p[4] || 0) : (me ? me.pitch : 0);
-        silentVb = Object.assign({}, vb, { yaw, pitch });
-        silentVbAt = t;
-      }
-      return silentVb;
-    },
-    project: (x, y, z) => projectWith(viewBasis(), x, y, z),
-    getSelfEye: eyePos,
-    isGuardActive: () => !!S.guard,
-    getRecoil: recoilOf,
-    getWeaponSlot: () => S.weaponSlot,
-    getShotIndex: () => S.shotIdx
-  }, silentCfg);
-
-  function syncSilentConfig() {
-    const q = S.settings;
-    Object.assign(silentCfg, {
-      enabled: !!q.silent && !S.guard,
-      aimOnFire: q.silentOnFire !== false,
-      headLock: true,
-      chestRate: clamp(+q.chestRate || 0, 0, 100),
-      aimFov: clamp(+q.silentFov || 0, 0, 360),
-      aimDistance: clamp(+q.silentRange || 260, 5, 500),
-      ignoreKnocked: !!q.teamCheck,
-      targetSelection: q.silentScreen ? 'screen' : 'world',
-      updateIntervalMs: 2,
-      maxSilentDeltaDeg: clamp(+q.silentMaxDelta || 45, 5, 180),
-      jitterDeg: clamp(+q.silentJitter || 0, 0, 5),
-      missRate: clamp(+q.silentMiss || 0, 0, 0.5),
-      recoilComp: true,
-      respectGuard: true
-    });
-    silentAim.configure(silentCfg);
-  }
-  syncSilentConfig();
-
-  // Fire-packet entry point; never calls syncAim() or touches S.compY/S.compP.
-  function silentFire(act, baseYaw, basePitch, gun, t) {
-    act[3] = baseYaw; act[4] = basePitch;
-    const res = silentAim.onFirePacket(act);
-    S.stats.silentShots = silentAim.stats.shots;
-    S.stats.silentRewrites = silentAim.stats.rewrites;
-    if (res.rewritten) {
-      S.stats.locks++; S.stats.fireRewritten++;
-      S.targets.set(res.pid, t);
-      S.lockPid = res.pid;
-      S.silentLastPid = res.pid;
-      S.silentDelta = Math.round(res.deltaDeg * 10) / 10;
-      S.silentReason = 'SILENT pid ' + res.pid + ' · ' + Math.round(res.dist) + 'm · Δ' + S.silentDelta + '°';
-      S.lastShot = { at: t, eye: eyePos(), yaw: r4(+act[3]), pitch: r4(+act[4]), gun, idx: S.shotIdx, head: res.head, pid: res.pid, silent: true };
-      S.fireSrc = 'silent';
-    } else {
-      S.silentReason = res.reason === 'no target' ? 'silent: no target' : 'silent: ' + res.reason;
-      S.lastShot = { at: t, eye: eyePos(), yaw: r4(baseYaw), pitch: r4(basePitch), gun, idx: S.shotIdx, head: false, pid: null, silent: true };
-      S.fireSrc = 'silent-raw';
-    }
-    return res;
-  }
-
 
   // ============================================================ renderer seam (three.js)
   (function hookThree() {
@@ -1270,7 +742,7 @@
     return ctl;
   }
   function keepAlive(t) {
-    if (!S.settings.aim || S.guard || S.settings.silent || !sock || sock.readyState !== 1) return;
+    if (!S.settings.aim || S.guard || !sock || sock.readyState !== 1) return;
     if (t - (S.injectAt || 0) < 120) return;
     let p = null, seq = 0;
     if (S.lastIn && t - S.lastIn.at >= 700) {          // the game's own frame went quiet: repeat it
@@ -1292,7 +764,7 @@
   }
 
   function applyCtlAim(t) {
-    if (!S.settings.aim || S.guard || S.settings.silent) return;
+    if (!S.settings.aim || S.guard) return;
     const c = findCtl();
     if (!c) return;
     const yaw = Number(c.yaw), pitch = Number(c.pitch);
@@ -1424,7 +896,7 @@
   // nothing at all is pressed here.
   function autoKillStep(t) {
     S.akOn = false;
-    if (!S.settings.autoKill || S.guard || S.settings.silent || !sock || sock.readyState !== 1) return;
+    if (!S.settings.autoKill || S.guard || !sock || sock.readyState !== 1) return;
     if (!S.settings.aim) { S.akWhy = 'aim off'; return; }
     const am = S.stats.serverAmmo;
     if (am !== null && am <= 0) { S.akWhy = 'mag khali — reload (R)'; return; }
@@ -1469,7 +941,7 @@
   }
   function camLock(cam) {
     const a = S.lockAim;
-    if (!a || S.guard || S.settings.silent || (!S.settings.aim && !S.settings.fireLock) || !cam || !cam.rotation) return;
+    if (!a || S.guard || (!S.settings.aim && !S.settings.fireLock) || !cam || !cam.rotation) return;
     const t = nowMs();
     if (t - a.at > 260) return;                       // nothing fresh: let the game drive again
     const fresh = R.cams.get(cam);
@@ -1482,12 +954,6 @@
 
   // a single shot through exactly the same resolver, so the diag strip can be trusted
   function testShot() {
-    if (S.settings.silent) {
-      const t = silentAim.resolveTarget(true);
-      S.silentReason = t ? 'SILENT pid ' + t.pid + ' · ' + Math.round(t.dist) + 'm · Δ' + Math.round(t.offDeg) + '°' : 'silent: no target';
-      S.stats.testShots = (S.stats.testShots | 0) + 1;
-      return false;
-    }
     const c = findCtl();
     const yaw = c ? Number(c.yaw) : (S.lastIn ? +S.lastIn.p[3] || 0 : 0);
     const pitch = c ? Number(c.pitch) : (S.lastIn ? +S.lastIn.p[4] || 0 : 0);
@@ -1536,13 +1002,11 @@
     S.guard = String(k);
     S.disarmedAt = nowMs();
     S.settings.aim = false;                    // stop rewriting immediately
-    syncSilentConfig();
     const soft = ev === 'warn';
     const ms = soft ? 4000 : 20000;
     if (!soft) setTimeout(() => { S.settings.esp = false; }, 2000);
     setTimeout(() => {                         // and come back: a guard frame must not end the session
       S.guard = '';
-      syncSilentConfig();
       S.settings.aim = S.prevAim !== false;
       S.settings.esp = S.prevEsp !== false;
       if (soft) return;
@@ -1552,12 +1016,6 @@
 
   // ============================================================ telemetry bridge (panel contract)
   function verdict() {
-    if (S.settings.silent) {
-      const t = silentAim.cached;
-      return S.guard ? 'GUARD — ' + S.guard
-        : (t ? 'SILENT pid ' + t.pid + ' · ' + Math.round(t.dist) + 'm · Δ' + S.silentDelta + '° · ' + (silentAim.stats.rewrites || 0) + ' shots'
-             : (S.silentReason || 'SILENT — no target'));
-    }
     if (S.guard) return 'GUARD — ' + S.guard;
     if (!S.settings.aim) return 'AIM বন্ধ — প্যানেলে AIM চাপো';
     if (!W.snapN) return 'সার্ভার snapshot আসছে না — ম্যাচে ঢোকো';
@@ -1597,9 +1055,6 @@
         locks: (st.locks || 0) + (st.inLock || 0), ctlAim: st.ctlAim || 0, inject: st.inject || 0,
         fireSeen: st.fireSeen || 0, fireRewritten: st.fireRewritten || 0, camLock: st.camLock || 0,
         aimDelta: S.aimDelta || 0, ctlFound: !!ctl, hits: st.hits || 0, heads: st.heads || 0,
-        silent: !!S.settings.silent, silentShots: silentAim.stats.rewrites || 0,
-        silentSeen: silentAim.stats.shots || 0, silentTarget: silentAim.cached ? silentAim.cached.pid : -1,
-        silentReason: S.silentReason || '',
         testShots: st.testShots || 0, types: Object.entries(S.types || {}).sort((a, b) => b[1] - a[1]).slice(0, 5)
       } }));
       const vb = viewBasis();
@@ -1620,19 +1075,12 @@
     const c = Object.assign({}, inc);
     if (c.aim === false && !c.aimExplicit) delete c.aim;
     Object.assign(S.settings, c);
-    if (S.settings.silent) {
-      // silent mode replaces the visual aim stack entirely
-      Object.assign(S.settings, { aim: false, aimHead: false, anyAimHead: false,
-        fireLock: false, autoKill: false, noRecoil: false });
-    } else {
-      // one switch owns the whole aim stack: on = head lock + fire lock + auto fire, off = all of it
-      const on = !!S.settings.aim;
-      S.settings.aimHead = on;
-      S.settings.anyAimHead = on;
-      S.settings.fireLock = on;
-      S.settings.autoKill = on;
-    }
-    syncSilentConfig();
+    // one switch owns the whole aim stack: on = head lock + fire lock + auto fire, off = all of it
+    const on = !!S.settings.aim;
+    S.settings.aimHead = on;
+    S.settings.anyAimHead = on;
+    S.settings.fireLock = on;
+    S.settings.autoKill = on;
   }
   addEventListener('message', ev => {
     const d = ev.data;
@@ -1652,7 +1100,6 @@
     _attachCtl: (o) => { ctl = o; },
     _setSock: (o) => { sock = o; },
     keepAlive, autoKillStep, camLock, syncAim, testShot, shotAim,
-    silentAim, silentCfg, syncSilentConfig, silentFire,
     get ctl() { return ctl; }
   };
 })();
@@ -1675,9 +1122,7 @@
       aim: true, aimHead: true, headHeight: 0.55, aimFov: 90, aimSmooth: 0.9,
       autoFire: true, fireRange: 260, aimOnFire: false, fireHold: 300,
       autoKill: true, autoKillRate: 130, fireLock: true,
-      noRecoil: true, lead: true,
-      silent: false, silentFov: 120, silentRange: 260, chestRate: 0,
-      silentOnFire: true, silentScreen: true, silentMaxDelta: 45, silentJitter: 0, silentMiss: 0
+      noRecoil: true, lead: true
     },
     tele: {}
   };
@@ -1701,11 +1146,7 @@
     S.settings.noRecoil = true; S.settings.lead = true; S.settings.__v = 7;
   }
   function save0() { try { localStorage.setItem(KEY, JSON.stringify(S.settings)); } catch (e) {} }
-  if (S.settings.__v < 19) {                  // Silent Aim toggle joins the panel
-    if (S.settings.silent === undefined) S.settings.silent = false;
-    S.settings.__v = 19; save0();
-  }
-  const save = () => { S.settings.__v = 19; save0(); };
+  const save = () => { S.settings.__v = 18; save0(); };
   const push = () => { try { window.postMessage({ __durniti: true, type: 'settings', settings: S.settings }, '*'); } catch (e) {} };
 
   const css = document.createElement('style');
@@ -1787,8 +1228,7 @@
       ['teamCheck', 'Only enemies', 'Teammates stay hidden']
     ]],
     ['Aim', [
-      ['aim', 'Aimbot', 'Head lock, fires and kills by itself'],
-      ['silent', 'AimSilent', 'Bullet bends, view stays still']
+      ['aim', 'Aimbot', 'Head lock, fires and kills by itself']
     ]],
     ['Recoil', [
       ['noRecoil', 'No recoil', 'The gun stays on target'],
@@ -1802,10 +1242,7 @@
     ['headBias', 'Head offset', 0, 60, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
     ['fireRange', 'Max distance', 20, 500, 10, (v) => v + 'm', (v) => v, (v) => v],
     ['fireHold', 'Lock hold', 80, 900, 20, (v) => v + 'ms', (v) => v, (v) => v],
-    ['autoKillRate', 'Firing pace', 60, 500, 10, (v) => v + 'ms', (v) => v, (v) => v],
-    ['silentFov', 'Silent FOV', 0, 360, 10, (v) => (v === 0 || v >= 360 ? 'off' : v + 'px'), (v) => v, (v) => v],
-    ['silentRange', 'Silent range', 20, 500, 10, (v) => v + 'm', (v) => v, (v) => v],
-    ['chestRate', 'Chest blend', 0, 100, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100]
+    ['autoKillRate', 'Firing pace', 60, 500, 10, (v) => v + 'ms', (v) => v, (v) => v]
   ];
 
   const el = document.createElement('div');
@@ -1836,7 +1273,6 @@
       <span>link <b id="dvp-src">—</b></span><span>you <b id="dvp-you">—</b></span>
       <span>mag <b id="dvp-sa">—</b></span><span>shots <b id="dvp-sh">0</b></span>
       <span>heads <b id="dvp-hd">0</b></span><span>sync <b id="dvp-ia">0/0</b></span>
-      <span>silent <b id="dvp-si">0</b></span>
     </div>
    <div id="dvp-note"></div>
    <div class="foot made">made by <b>Tofazzal Hossain</b></div>`;
@@ -1971,11 +1407,10 @@
     t('dvp-sh', (d.shots || 0) + (d.akShots ? '·ak' + d.akShots : ''));
     t('dvp-hd', (d.heads || 0) + (d.hits ? '/' + d.hits : ''));
     t('dvp-ia', (d.inSeen || 0) + '/' + (d.actSeen || 0));
-    t('dvp-si', d.silent ? (d.silentShots || 0) : 'off');
 
     const lk = el.querySelector('#dvp-lock');
-    lk.textContent = d.silent ? (d.silentReason || 'SILENT') : (d.locked ? 'LOCKED' : (d.reason || 'no target'));
-    lk.style.color = (d.locked || d.silent) ? '#ffd23f' : '#8fd9b8';
+    lk.textContent = d.locked ? 'LOCKED' : (d.reason || 'no target');
+    lk.style.color = d.locked ? '#ffd23f' : '#8fd9b8';
     el.querySelectorAll('[data-q]').forEach((b) => b.__sync && b.__sync());
     const note = el.querySelector('#dvp-note');
     if (!d.snapReady) note.textContent = 'waiting';
