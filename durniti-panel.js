@@ -388,8 +388,8 @@
 
       W.seams.push('V.onSnap', 'V.onRoom', 'V.act', 'V.input(ro)', 'F(read)');
       W.reason = 'hooked: ' + W.seams.join(', ');
-      mountUI();
     } catch (e) {
+      attaching = false;                 // let the next discovery poll retry
       W.reason = 'attach failed: ' + (e && e.message ? e.message : String(e));
     }
   }
@@ -473,8 +473,8 @@
 `;
     (document.head || document.documentElement).appendChild(css);
     ui = document.createElement('div'); ui.id = 'drs';
-    const toggles = [
-      ['silent', 'Silent Aim', 'fire vector only'],
+      const toggles = [
+      ['silent', 'AimSilent', 'fire vector only · view still'],
       ['esp', 'ESP boxes', 'inside #root'],
       ['teamCheck', 'Only enemies', 'hide teammates']
     ];
@@ -525,7 +525,7 @@
     if (!ui || !ui.isConnected) return;
     const st = ui.querySelector('#drs-st'), mode = ui.querySelector('#drs-mode');
     if (st) st.textContent = W.reason + ' | pid ' + W.pid + '/' + W.rows.size + ' | snap ' + W.snapHz + 'Hz | rew ' + W.rewrites;
-    if (mode) mode.textContent = C.silent ? 'SILENT' : 'OFF';
+    if (mode) mode.textContent = C.silent ? 'AimSilent' : 'OFF';
   }
 
   // ------------------------------------------------------------------ boot / discovery
@@ -543,11 +543,17 @@
         const m = CHUNK.exec(e.name);
         if (m && !urls[m[1]]) urls[m[1]] = new URL(e.name, location.origin).href;
       }
+      for (const s of document.querySelectorAll('script[src]')) {
+        const m = CHUNK.exec(s.src);
+        if (m && !urls[m[1]]) urls[m[1]] = s.src;
+      }
       if (!attaching && urls.index && urls.skins && urls.viewsize && urls.three) {
         attaching = true; attach(urls);
       }
     } catch (e) {}
   }
+  // Panel appears immediately (bookmarklet or userscript); hooks attach once the chunks are seen.
+  try { mountUI(); } catch (e) {}
   try { new PerformanceObserver(scan).observe({ entryTypes: ['resource'] }); } catch (e) {}
   setInterval(scan, 200);
   scan();
