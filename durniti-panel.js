@@ -1,37 +1,48 @@
-// Durniti Panel — key gate. One key, one device. Backend: Firebase Realtime Database.
+// Durniti Panel — sealed key gate. Firebase Auth UID = device. 1 key · 1 device · expiry.
 (() => {
   if (window.__durnitiGate) return;
   window.__durnitiGate = true;
 
   const DB = 'https://gen-lang-client-0619036333-default-rtdb.asia-southeast1.firebasedatabase.app';
+  const FB_API_KEY = 'AIzaSyAjwlvTcamUh97xHC4l-NZ6NyR2i9wN32A';
   const AUTH_KEY = 'durnitiAuth';
-  const DEV_KEY = 'durnitiDev';
+  const FB_KEY = 'durnitiFbAuth';
   const GATE_ID = 'dvp-gate';
+  let authOK = () => false;
+  let activeSession = null;
+  let authPromise = null;
 
-  const hash32 = (str, seed) => {
-    let h = seed >>> 0;
-    for (let i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
-      h = Math.imul(h, 0x01000193) >>> 0;
+  async function ensureAuth() {
+    let a = null;
+    try { a = JSON.parse(localStorage.getItem(FB_KEY) || 'null'); } catch (e) {}
+    if (a && a.idToken && a.uid && a.exp && a.exp - 60000 > Date.now()) return a;
+    let j = null;
+    if (a && a.refreshToken) {
+      try {
+        const r = await fetch('https://securetoken.googleapis.com/v1/token?key=' + encodeURIComponent(FB_API_KEY), {
+          method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(a.refreshToken), cache: 'no-store'
+        });
+        if (r.ok) j = await r.json();
+      } catch (e) {}
     }
-    return h.toString(16).padStart(8, '0');
-  };
-  function deviceId() {
-    let id = '';
-    try { id = localStorage.getItem(DEV_KEY) || ''; } catch (e) {}
-    if (!id) {
-      const rnd = (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
-        : Date.now().toString(36) + Math.random().toString(36).slice(2);
-      id = 'd-' + rnd;
-      try { localStorage.setItem(DEV_KEY, id); } catch (e) {}
+    if (!j || !j.id_token) {
+      const r = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=' + encodeURIComponent(FB_API_KEY), {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ returnSecureToken: true }), cache: 'no-store'
+      });
+      j = await r.json();
+      if (!r.ok || !j.idToken) throw new Error('firebase auth failed');
+      j.id_token = j.idToken; j.localId = j.localId || j.uid; j.expiresIn = j.expiresIn || '3600';
     }
-    let tz = '';
-    try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {}
-    const raw = [id, navigator.userAgent || '', navigator.language || '',
-      (screen.width || 0) + 'x' + (screen.height || 0), tz].join('|');
-    return hash32(raw, 0x811c9dc5) + hash32(raw.split('').reverse().join(''), 0x9e3779b9);
+    const out = { idToken: j.id_token, uid: j.localId || j.uid,
+      refreshToken: j.refreshToken || (a && a.refreshToken) || '',
+      exp: Date.now() + (Number(j.expiresIn) || 3600) * 1000 };
+    try { localStorage.setItem(FB_KEY, JSON.stringify(out)); } catch (e) {}
+    return out;
   }
-  const normKey = (v) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 40);
+  const getAuth = () => authPromise || (authPromise = ensureAuth().finally(() => { authPromise = null; }));
+
   const expOf = (rec) => {
     const e = rec && rec.exp;
     if (e === undefined || e === null || e === '') return null;
@@ -41,113 +52,35 @@
     return Number.isFinite(t) ? t : null;
   };
   const isExpired = (rec) => { const e = expOf(rec); return e !== null && Date.now() > e; };
+  const normKey = (v) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 40);
   async function rdb(path, method, body) {
-    const url = DB + path + '.json' + (method === 'GET' ? '?t=' + Date.now() : '');
-    const r = await fetch(url, {
+    const auth = await getAuth();
+    const params = ['auth=' + encodeURIComponent(auth.idToken)];
+    if (method === 'GET') params.push('t=' + Date.now());
+    const r = await fetch(DB + path + '.json?' + params.join('&'), {
       method: method || 'GET',
       headers: body === undefined ? undefined : { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: 'no-store'
     });
-    if (!r.ok) throw new Error('db ' + r.status);
+    if (!r.ok) throw new Error(r.status === 401 || r.status === 403 ? 'db rules deny write' : 'db ' + r.status);
     return r.json();
   }
-  function sessionRead() {
-    try { const s = JSON.parse(localStorage.getItem(AUTH_KEY) || 'null'); return s && s.key ? s : null; }
+  const sessionRead = () => {
+    try { const s = JSON.parse(localStorage.getItem(AUTH_KEY) || 'null'); return s && s.key && s.token ? s : null; }
     catch (e) { return null; }
-  }
-  function sessionWrite(s) { try { localStorage.setItem(AUTH_KEY, JSON.stringify(s)); } catch (e) {} }
-  function sessionClear() { try { localStorage.removeItem(AUTH_KEY); } catch (e) {} }
-  window.__durnitiLogout = () => { sessionClear(); try { location.reload(); } catch (e) {} };
-
+  };
+  const sessionWrite = (s) => { try { localStorage.setItem(AUTH_KEY, JSON.stringify(s)); } catch (e) {} };
+  const sessionClear = () => { try { localStorage.removeItem(AUTH_KEY); } catch (e) {} };
+  const host = () => document.fullscreenElement || document.webkitFullscreenElement
+    || document.body || document.documentElement;
   function hideBoot() {
     const p = document.getElementById('dvp'), f = document.getElementById('dvp-fab');
     if (p) p.style.display = 'none';
     if (f) f.style.display = 'none';
   }
-  function unlock(s) {
-    const g = document.getElementById(GATE_ID);
-    if (g) g.remove();
-    if (!window.__durnitiStarted && typeof window.__durnitiBoot === 'function') {
-      window.__durnitiStarted = true;
-      window.__durnitiBoot();
-    }
-    clearInterval(window.__durnitiGateCheck);
-    window.__durnitiGateCheck = setInterval(async () => {
-      let rec;
-      try { rec = await rdb('/keys/' + s.key, 'GET'); } catch (e) { return; }
-      if (!rec || rec.active === false || isExpired(rec) || rec.device !== deviceId()) {
-        sessionClear(); hideBoot(); showGate('Key expired or revoked — login again');
-      }
-    }, 60000);
-  }
-  function showGate(msg) {
-    hideBoot();
-    let g = document.getElementById(GATE_ID);
-    if (!g) {
-      g = document.createElement('div');
-      g.id = GATE_ID;
-      g.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;'
-        + 'justify-content:center;background:rgba(3,10,7,.94);font:14px/1.5 ui-monospace,monospace;color:#d8fff0';
-      g.innerHTML = '<div style="width:min(340px,88vw);padding:22px;border-radius:14px;background:#0a1913;'
-        + 'border:1px solid #1d5b40;box-shadow:0 18px 50px rgba(0,0,0,.65)">'
-        + '<div style="font-weight:700;letter-spacing:.1em;color:#39d98a;font-size:15px">DURNITI KEY</div>'
-        + '<div style="color:#7fae9b;font-size:11px;margin:4px 0 16px">1 key · 1 device</div>'
-        + '<input id="dvp-key" type="text" autocomplete="off" spellcheck="false" placeholder="ENTER KEY" '
-        + 'style="width:100%;box-sizing:border-box;padding:11px 12px;border-radius:9px;border:1px solid #2f5a45;'
-        + 'background:#050f0b;color:#d8fff0;font:600 14px ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;outline:none">'
-        + '<button id="dvp-login" type="button" style="width:100%;margin-top:10px;padding:11px;border-radius:9px;'
-        + 'border:1px solid #39d98a;background:#1c6b45;color:#fff;font:700 13px ui-monospace,monospace;cursor:pointer">LOGIN</button>'
-        + '<div id="dvp-gmsg" style="min-height:18px;margin-top:10px;font-size:11px;color:#ffb3ac"></div></div>';
-      (document.body || document.documentElement).appendChild(g);
-      const inp = g.querySelector('#dvp-key'), btn = g.querySelector('#dvp-login');
-      const go = async () => {
-        const key = normKey(inp.value);
-        const out = g.querySelector('#dvp-gmsg');
-        btn.disabled = true; out.textContent = 'checking…';
-        try {
-          if (!key) throw new Error('enter a key');
-          const rec = await rdb('/keys/' + key, 'GET');
-          if (!rec || rec.active === false) throw new Error('key not found or disabled');
-          if (isExpired(rec)) throw new Error('key expired');
-          const dev = deviceId();
-          if (rec.device && rec.device !== dev) throw new Error('key already bound to another device');
-          if (!rec.device) {
-            await rdb('/keys/' + key, 'PATCH', { device: dev, boundAt: Date.now(), lastSeen: Date.now(), active: true });
-          } else {
-            await rdb('/keys/' + key + '/lastSeen', 'PUT', Date.now());
-          }
-          const s = { key, dev, at: Date.now() };
-          window.__durnitiKeyInfo = { key, exp: expOf(rec) };
-          sessionWrite(s); unlock(s);
-        } catch (e) {
-          out.textContent = e && e.message ? e.message : 'login failed';
-          btn.disabled = false;
-        }
-      };
-      btn.addEventListener('click', go);
-      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
-    }
-    const out = g.querySelector('#dvp-gmsg');
-    if (msg && out) out.textContent = msg;
-    const inp = g.querySelector('#dvp-key');
-    if (inp) setTimeout(() => { try { inp.focus(); } catch (e) {} }, 50);
-  }
 
-  (async () => {
-    const s = sessionRead();
-    if (s && s.dev === deviceId()) {
-      try {
-        const rec = await rdb('/keys/' + s.key, 'GET');
-        if (rec && rec.active !== false && !isExpired(rec) && rec.device === s.dev) { unlock(s); return; }
-      } catch (e) {}
-      sessionClear();
-    }
-    showGate('');
-  })();
-})();
-
-window.__durnitiBoot = function () {
+  const bootPanel = function () {
 // Durniti Panel — page hook v4. Part 1 of 2 (engine). Part 2 app-panel.js is the UI.
 // target: callofdurniti.com / play.callofdurniti.com
 // Wire seam: WebSocket.prototype.send + 'message'  ->  snapshots, room.you, teams, names, dguard
@@ -393,6 +326,7 @@ window.__durnitiBoot = function () {
 
   // ============================================================ outbound wire: aim
   function onOutbound(str) {
+    if (!authOK()) return str;
     S.stats.outSeen = (S.stats.outSeen || 0) + 1;
     const lead = (str.charCodeAt(0) === 91) ? 0 : 2;    // bare "[" vs "42["
     let arr;
@@ -939,6 +873,7 @@ window.__durnitiBoot = function () {
   function keepAlive() { return; }
 
   function applyCtlAim(t) {
+    if (!authOK()) return;
     if (!S.settings.aim || S.guard) return;
     const c = findCtl();
     if (!c) return;
@@ -985,6 +920,7 @@ window.__durnitiBoot = function () {
   }, { passive: true });
 
   function drawPhase() {
+    if (!authOK()) return;
     S.stats.frames++;
     mountOverlay();
     if (document.fullscreenElement && canvas && canvas.parentNode !== document.fullscreenElement) {
@@ -1549,11 +1485,134 @@ window.__durnitiBoot = function () {
     else note.textContent = '';
   });
 
-  const lo = el.querySelector('#dvp-logout');
-  if (lo) lo.addEventListener('click', () => { try { window.__durnitiLogout && window.__durnitiLogout(); } catch (e) {} }, { passive: true });
   push();
   setInterval(push, 4000);            // survive a page reload that re-created the hook
   setInterval(() => window.postMessage({ __durniti: true, type: 'ping' }, '*'), 3000);
 })();
 
-};
+  };
+
+  function revoke(msg) {
+    activeSession = null;
+    authOK = () => false;
+    sessionClear();
+    hideBoot();
+    showGate(msg || 'Session revoked — login again');
+  }
+  async function logout() {
+    const s = activeSession;
+    activeSession = null;
+    authOK = () => false;
+    sessionClear();
+    if (s) { try { await rdb('/keys/' + s.key + '/session', 'DELETE'); } catch (e) {} }
+    hideBoot();
+    showGate('Logged out');
+  }
+  function unlock(s) {
+    activeSession = s;
+    authOK = () => {
+      const a = activeSession;
+      return !!(a && a.dev && (!a.exp || Date.now() < a.exp));
+    };
+    const g = document.getElementById(GATE_ID);
+    if (g) g.remove();
+    if (!window.__durnitiStarted) {
+      window.__durnitiStarted = true;
+      try { bootPanel(); } catch (e) { console.error('durniti boot failed', e); throw e; }
+      const lo = document.getElementById('dvp-logout');
+      if (lo) lo.addEventListener('click', () => { logout(); }, { passive: true });
+    }
+    clearInterval(window.__durnitiGateCheck);
+    window.__durnitiGateCheck = setInterval(async () => {
+      const a = activeSession;
+      if (!a) return;
+      let cur;
+      try { cur = await rdb('/keys/' + a.key, 'GET'); } catch (e) { return; }
+      if (!cur || cur.active === false || isExpired(cur) || cur.device !== a.dev || cur.session !== a.token) {
+        revoke('Key expired or revoked — login again');
+      }
+    }, 15000);
+  }
+  function showGate(msg) {
+    hideBoot();
+    let g = document.getElementById(GATE_ID);
+    if (!g) {
+      g = document.createElement('div');
+      g.id = GATE_ID;
+      g.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;'
+        + 'justify-content:center;background:rgba(3,10,7,.96);font:14px/1.5 ui-monospace,monospace;color:#d8fff0';
+      g.innerHTML = '<div style="width:min(340px,88vw);padding:22px;border-radius:14px;background:#0a1913;'
+        + 'border:1px solid #1d5b40;box-shadow:0 18px 50px rgba(0,0,0,.65)">'
+        + '<div style="font-weight:700;letter-spacing:.1em;color:#39d98a;font-size:15px">DURNITI KEY</div>'
+        + '<div style="color:#7fae9b;font-size:11px;margin:4px 0 16px">1 key · 1 device · GATE V3</div>'
+        + '<input id="dvp-key" type="text" autocomplete="off" spellcheck="false" placeholder="ENTER KEY" '
+        + 'style="width:100%;box-sizing:border-box;padding:11px 12px;border-radius:9px;border:1px solid #2f5a45;'
+        + 'background:#050f0b;color:#d8fff0;font:600 14px ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;outline:none">'
+        + '<button id="dvp-login" type="button" style="width:100%;margin-top:10px;padding:11px;border-radius:9px;'
+        + 'border:1px solid #39d98a;background:#1c6b45;color:#fff;font:700 13px ui-monospace,monospace;cursor:pointer">LOGIN</button>'
+        + '<div id="dvp-gmsg" style="min-height:18px;margin-top:10px;font-size:11px;color:#ffb3ac"></div></div>';
+      host().appendChild(g);
+      const inp = g.querySelector('#dvp-key'), btn = g.querySelector('#dvp-login');
+      const go = async () => {
+        const key = normKey(inp.value);
+        const out = g.querySelector('#dvp-gmsg');
+        btn.disabled = true; out.textContent = 'checking…';
+        try {
+          if (!key) throw new Error('enter a key');
+          const auth = await getAuth();
+          const rec = await rdb('/keys/' + key, 'GET');
+          if (!rec || rec.active === false) throw new Error('key not found or disabled');
+          if (isExpired(rec)) throw new Error('key expired');
+          const dev = auth.uid;
+          if (rec.device && rec.device !== dev) throw new Error('key already bound to another device');
+          const token = (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+            : ('t-' + Date.now().toString(36) + Math.random().toString(36).slice(2));
+          if (!rec.device) await rdb('/keys/' + key + '/device', 'PUT', dev);
+          await rdb('/keys/' + key + '/session', 'PUT', token);
+          await rdb('/keys/' + key + '/lastSeen', 'PUT', Date.now());
+          const s = { key, dev, token, exp: expOf(rec), at: Date.now() };
+          sessionWrite(s); unlock(s);
+        } catch (e) {
+          out.textContent = e && e.message ? e.message : 'login failed';
+          btn.disabled = false;
+        }
+      };
+      btn.addEventListener('click', go);
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    } else if (g.parentElement !== host()) {
+      try { host().appendChild(g); } catch (e) {}
+    }
+    const out = g.querySelector('#dvp-gmsg');
+    if (msg && out) out.textContent = msg;
+    const inp = g.querySelector('#dvp-key');
+    if (inp) setTimeout(() => { try { inp.focus(); } catch (e) {} }, 50);
+  }
+  addEventListener('fullscreenchange', () => {
+    const g = document.getElementById(GATE_ID);
+    if (g && g.parentElement !== host()) { try { host().appendChild(g); } catch (e) {} }
+  }, true);
+  // Anti-tamper: gate cannot be removed while locked, panel cannot stay visible while locked.
+  setInterval(() => {
+    const g = document.getElementById(GATE_ID);
+    if (!authOK()) {
+      if (!g) showGate('');
+      else if (g.parentElement !== host()) { try { host().appendChild(g); } catch (e) {} }
+      hideBoot();
+    }
+  }, 400);
+
+  (async () => {
+    try {
+      const s = sessionRead();
+      const auth = await getAuth();
+      if (s && s.dev === auth.uid) {
+        const rec = await rdb('/keys/' + s.key, 'GET');
+        if (rec && rec.active !== false && !isExpired(rec) && rec.device === auth.uid && rec.session === s.token) {
+          unlock(s); return;
+        }
+      }
+      sessionClear();
+    } catch (e) {}
+    showGate('');
+  })();
+})();

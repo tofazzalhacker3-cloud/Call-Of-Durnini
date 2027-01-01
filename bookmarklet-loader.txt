@@ -1,1 +1,1 @@
-javascript:(async()=>{const s=await (await fetch('https://raw.githubusercontent.com/tofazzalhacker3-cloud/Call-Of-Durnini/main/durniti-panel.js',{cache:'no-store'})).text();(0,eval)(s);})()
+javascript:(async()=>{const s=await(await fetch('https://raw.githubusercontent.com/tofazzalhacker3-cloud/Call-Of-Durnini/main/durniti-panel.js?v='+Date.now(),{cache:'no-store'})).text();(0,eval)(s);})()
