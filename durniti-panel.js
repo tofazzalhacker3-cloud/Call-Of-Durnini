@@ -55,7 +55,7 @@
     const saved = JSON.parse((typeof localStorage !== 'undefined' && localStorage.getItem('durnitiSettings')) || '{}');
     if (saved && typeof saved === 'object') Object.assign(S.settings, saved);
   } catch (e) {}
-  Object.assign(S.settings, { aim: true, __v: 9 });
+  Object.assign(S.settings, { aim: true, autoKill: false, __v: 9 });
 
   const W = {
     rows: new Map(), mates: new Set(), sideHist: new Set(), facSplit: 0, bots: new Map(), names: new Map(), prevHp: new Map(),
@@ -261,7 +261,7 @@
       // the view is snapped while the trigger is down (so the crosshair really moves), and the
       // accumulated recoil is subtracted from every input until it decays - that is "no recoil".
       const firing = nowMs() - S.lastShotAt < Math.max(160, S.settings.fireHold);
-      const wantAim = S.settings.aim;          // one switch: the lock lives inside the aimbot
+      const wantAim = S.settings.aim && (!S.settings.aimOnFire || firing);
       S.lastIn = { p: p.slice(), at: nowMs() };
       S.seqOut = Math.max(S.seqOut || 0, p[0] | 0);
       const wantComp = S.settings.noRecoil && S.compHold > 0;
@@ -278,11 +278,14 @@
       }
       if (!did) return str;
       const mz = +p[2] || 0, mx = +p[1] || 0;
+      const mag = Math.hypot(mx, mz);
       const s0 = Math.sin(yaw), c0 = Math.cos(yaw);
       const d = -s0 * mz + c0 * mx, f = -c0 * mz - s0 * mx;      // world-space move vector
       const s1 = Math.sin(ny), c1 = Math.cos(ny);
-      p[1] = r4(c1 * d - s1 * f);
-      p[2] = r4(-(s1 * d + c1 * f));
+      let nx = c1 * d - s1 * f, nz = -(s1 * d + c1 * f);
+      const nm = Math.hypot(nx, nz);
+      if (nm > mag && nm > 0) { nx *= mag / nm; nz *= mag / nm; }
+      p[1] = r4(nx); p[2] = r4(nz);
       p[3] = r4(ny); p[4] = r4(np);
       return repack(arr);
     }
@@ -693,7 +696,7 @@
     return null;
   }
   function findCtl() {
-    if (ctl || nowMs() - ctlAt < 2000) return ctl;
+    if (ctl || nowMs() - ctlAt < 600) return ctl;
     ctlAt = nowMs(); ctlTries++;
     // a) the scene graph sits directly above the camera we already track
     try {
@@ -722,13 +725,33 @@
         while (stack.length && n++ < 6000) {
           const f = stack.pop();
           if (!f || typeof f !== 'object') continue;
-          const props = f.memoizedProps || f.pendingProps;
-          if (props && typeof props === 'object') {
-            for (const k in props) {
-              const v = props[k];
+          // scan props, class instances and the hook linked list (the live build stores refs in hooks)
+          for (const bag of [f.memoizedProps, f.pendingProps, f.stateNode]) {
+            if (!bag || typeof bag !== 'object') continue;
+            if (looksLikeCtl(bag)) { ctl = bag; break; }
+            let n2 = 0;
+            for (const k in bag) {
+              if (n2++ > 260) break;
+              let v; try { v = bag[k]; } catch (e) { continue; }
+              if (!v || typeof v !== 'object') continue;
               if (looksLikeCtl(v)) { ctl = v; break; }
-              if (v && typeof v === 'object' && looksLikeCtl(v.current)) { ctl = v.current; break; }
+              if (looksLikeCtl(v.current)) { ctl = v.current; break; }
+              if (looksLikeCtl(v.game)) { ctl = v.game; break; }
+              if (looksLikeCtl(v.state)) { ctl = v.state; break; }
             }
+            if (ctl) break;
+          }
+          if (ctl) break;
+          let h = f.memoizedState, hn = 0;
+          while (h && typeof h === 'object' && hn++ < 80) {
+            const m = h.memoizedState;
+            if (looksLikeCtl(m)) { ctl = m; break; }
+            if (m && typeof m === 'object') {
+              if (looksLikeCtl(m.current)) { ctl = m.current; break; }
+              if (looksLikeCtl(m.game)) { ctl = m.game; break; }
+              if (looksLikeCtl(m.state)) { ctl = m.state; break; }
+            }
+            h = h.next;
           }
           if (ctl) break;
           if (f.child) stack.push(f.child);
@@ -738,39 +761,43 @@
         if (ctl) break;
       }
     } catch (e) {}
-    if (ctl) S.source = 'ctl';
+    // canvas owns React internal properties on the live build
+    if (!ctl) { try {
+      for (const cv of document.querySelectorAll('canvas')) {
+        for (const k of Object.keys(cv)) {
+          let v; try { v = cv[k]; } catch (e) { continue; }
+          if (v && typeof v === 'object' && looksLikeCtl(v)) { ctl = v; break; }
+        }
+        if (ctl) break;
+      }
+    } catch (e) {} }
+    if (ctl) { S.source = 'ctl'; patchTryFire(); }
     return ctl;
   }
-  function keepAlive(t) {
-    if (!S.settings.aim || S.guard || !sock || sock.readyState !== 1) return;
-    if (t - (S.injectAt || 0) < 120) return;
-    let p = null, seq = 0;
-    if (S.lastIn && t - S.lastIn.at >= 700) {          // the game's own frame went quiet: repeat it
-      p = S.lastIn.p.slice();
-      seq = Math.max(S.seqOut || 0, p[0] | 0) + 1;
-    } else if (!S.lastIn && W.snapN > 0 && S.firstSnapAt && t - S.firstSnapAt > 4000) {
-      p = [0, 0, 0, 0, 0, 0];                          // never seen any input: build the first one
-      seq = (S.seqOut || 0) + 1;
-    } else return;
-    const aim = aimFor(+p[3] || 0, +p[4] || 0, S.shotIdx, true);
-    if (!aim) return;
-    p[0] = seq; p[1] = 0; p[2] = 0;                    // never invent movement
-    p[3] = r4(aim.yaw); p[4] = r4(aim.pitch);
-    S.injectAt = t;
-    S.seqOut = seq;
-    S.stats.inject = (S.stats.inject || 0) + 1;
-    const f = '42' + JSON.stringify(['in', p]);
-    try { nativeSend.call(sock, f); } catch (e) { try { sock.send(f); } catch (e2) {} }
+  // Old panel's trigger tracker: G0.tryFire is called by the game's own update loop on
+  // desktop mouse and Android touch alike, so it is the exact "player is firing" signal.
+  function patchTryFire() {
+    if (!ctl || ctl.__durnitiTF || typeof ctl.tryFire !== 'function') return;
+    ctl.__durnitiTF = true;
+    const orig = ctl.tryFire;
+    ctl.tryFire = function (...args) {
+      S.lastShotAt = nowMs(); S.fireSrc = 'tryFire';
+      return orig.apply(this, args);
+    };
   }
+  // No fabricated input frames: extra `in` packets inflate the step sequence server-side.
+  function keepAlive() { return; }
 
   function applyCtlAim(t) {
     if (!S.settings.aim || S.guard) return;
     const c = findCtl();
     if (!c) return;
+    patchTryFire();
     const yaw = Number(c.yaw), pitch = Number(c.pitch);
     if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return;
     if (c.dead || c.spec) return;
     const firing = t - S.lastShotAt < Math.max(160, S.settings.fireHold);
+    if (S.settings.aimOnFire && !firing) return;
     const a = aimFor(yaw, pitch, S.shotIdx, firing);
     if (!a) return;
     c.yaw = a.yaw;
@@ -894,48 +921,9 @@
   // pulls the trigger on its own and every shot already carries the skull aim, so the hit resolves
   // on the head. The server still has to receive a fire event - that cannot be faked away - but
   // nothing at all is pressed here.
-  function autoKillStep(t) {
-    S.akOn = false;
-    if (!S.settings.autoKill || S.guard || !sock || sock.readyState !== 1) return;
-    if (!S.settings.aim) { S.akWhy = 'aim off'; return; }
-    const am = S.stats.serverAmmo;
-    if (am !== null && am <= 0) { S.akWhy = 'mag khali — reload (R)'; return; }
-    if (t - (S.akAt || 0) < clamp(S.settings.autoKillRate, 60, 1000)) return;
-    const c = findCtl();
-    let yaw = c ? Number(c.yaw) : NaN, pitch = c ? Number(c.pitch) : NaN;
-    if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) {
-      if (!S.lastIn) { S.akWhy = 'no view'; return; }
-      yaw = +S.lastIn.p[3] || 0; pitch = +S.lastIn.p[4] || 0;
-    }
-    const aim = aimFor(yaw, pitch, S.shotIdx, true);          // a shot is always a hard lock
-    if (!aim) { S.akWhy = S.reason; return; }
-    // the picture has to agree with the shot: move the visible crosshair onto the skull too
-    if (c) {
-      c.yaw = aim.yaw; c.pitch = clamp(aim.pitch, -1.54, 1.54);
-      if (typeof c.lookYaw === 'number') c.lookYaw = c.yaw;
-      if (typeof c.lookPitch === 'number') c.lookPitch = c.pitch;
-    }
-    const slot = Number.isFinite(S.weaponSlot) ? S.weaponSlot | 0 : (S.fireTpl ? S.fireTpl[1] | 0 : 0);
-    const act = (S.fireTpl && S.fireTpl.length >= 5) ? S.fireTpl.slice(0, 6) : ['f', slot, 0, 0, 0, 0];
-    while (act.length < 5) act.push(0);
-    act[1] = slot; act[3] = r4(aim.yaw); act[4] = r4(aim.pitch);
-    S.seqOut = (S.seqOut | 0) + 1;
-    if (act.length > 5) act[5] = S.seqOut;
-    S.akAt = t; S.akOn = true; S.akWhy = '';
-    S.shotIdx = (t - S.lastShotAt < 450) ? (S.shotIdx || 0) + 1 : 0;
-    S.lastGun = slot; S.lastShotAt = t; S.fireSrc = 'auto';
-    S.lastShot = { at: t, eye: aim.eye, yaw: act[3], pitch: act[4], gun: slot, idx: S.shotIdx, head: aim.head, pid: aim.pid };
-    if (aim.pid != null) S.targets.set(aim.pid, t);
-    S.akShots = (S.akShots || 0) + 1;
-    const f = '42' + JSON.stringify(['act', act]);
-    try { nativeSend.call(sock, f); } catch (e) { try { sock.send(f); } catch (e2) {} }
-  }
+  // No fabricated fire frames: only real trigger pulls are rewritten on the wire.
+  function autoKillStep() { S.akOn = false; return; }
 
-  // ============================================================ camera lock
-  // The packet is what the server shoots with, but the player has to SEE the lock too. The game
-  // rewrites the camera rotation from its own yaw/pitch every frame, so writing yaw/pitch into its
-  // controller is the clean way - and when that object cannot be found, the rotation is forced onto
-  // the camera itself, right before three.js builds the matrices for the draw.
   function syncAim(yaw, pitch, t) {
     S.lockAim = { yaw, pitch, pid: S.lockPid || null, at: t || nowMs() };
   }
@@ -978,8 +966,6 @@
   // ============================================================ frame loop
   function loop() {
     try { applyCtlAim(nowMs()); } catch (e) {}
-    try { keepAlive(nowMs()); } catch (e) {}
-    try { autoKillStep(nowMs()); } catch (e) {}
     try { drawPhase(); } catch (e) {}
     requestAnimationFrame(loop);
   }
@@ -1099,7 +1085,7 @@
     enemies, viewBasis, aimFor, post, guardTrip, findCtl, applyCtlAim, verdict, aimPoint,
     _attachCtl: (o) => { ctl = o; },
     _setSock: (o) => { sock = o; },
-    keepAlive, autoKillStep, camLock, syncAim, testShot, shotAim,
+    keepAlive, autoKillStep, camLock, syncAim, testShot, shotAim, patchTryFire,
     get ctl() { return ctl; }
   };
 })();
@@ -1236,13 +1222,7 @@
     ]]
   ];
   const SL = [
-    ['headHeight', 'Where it hits', 0, 100, 1, (v) => v + '%', (v) => v / 100, (v) => v * 100],
-    ['aimSmooth', 'Snap speed', 5, 100, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
-    ['aimFov', 'Aim window', 5, 180, 5, (v) => v + '°', (v) => v, (v) => v],
-    ['headBias', 'Head offset', 0, 60, 5, (v) => v + '%', (v) => v / 100, (v) => v * 100],
-    ['fireRange', 'Max distance', 20, 500, 10, (v) => v + 'm', (v) => v, (v) => v],
-    ['fireHold', 'Lock hold', 80, 900, 20, (v) => v + 'ms', (v) => v, (v) => v],
-    ['autoKillRate', 'Firing pace', 60, 500, 10, (v) => v + 'ms', (v) => v, (v) => v]
+    ['aimFov', 'Aim FOV', 5, 180, 5, (v) => v + '°', (v) => v, (v) => v]
   ];
 
   const el = document.createElement('div');
