@@ -10,6 +10,7 @@
   const GATE_ID = 'dvp-gate';
   let authOK = () => false;
   let activeSession = null;
+  let lastCheck = 0, checking = false, listenersAdded = false;
 
   const hash32 = (str, seed) => {
     let h = seed >>> 0;
@@ -1481,6 +1482,7 @@
   };
 
   function revoke(msg) {
+    clearInterval(window.__durnitiGateCheck);
     activeSession = null;
     authOK = () => false;
     sessionClear();
@@ -1488,17 +1490,37 @@
     showGate(msg || 'Session revoked — login again');
   }
   function logout() {
+    clearInterval(window.__durnitiGateCheck);
     activeSession = null;
     authOK = () => false;
     sessionClear();
     hideBoot();
     showGate('Logged out');
   }
+  async function validateNow() {
+    const a = activeSession;
+    if (!a || checking) return;
+    checking = true; lastCheck = Date.now();
+    try {
+      const cur = await rdb('/keys/' + a.key);
+      const bound = (cur && typeof cur.device === 'string' && cur.device) || bindsRead()[a.key];
+      if (!cur || cur.active === false || isExpired(cur) || bound !== a.dev) {
+        revoke(isExpired(cur) ? 'Key expired — login again' : 'Key revoked — login again');
+      } else if (activeSession && expOf(cur)) {
+        activeSession.exp = expOf(cur);
+      }
+    } catch (e) {}
+    finally { checking = false; }
+  }
   function unlock(s) {
     activeSession = s;
+    lastCheck = Date.now();
     authOK = () => {
       const a = activeSession;
-      return !!(a && a.dev === deviceId() && (!a.exp || Date.now() < a.exp));
+      if (!a || a.dev !== deviceId()) return false;
+      if (a.exp && Date.now() >= a.exp) { revoke('Key expired — login again'); return false; }
+      if (Date.now() - lastCheck > 2000) validateNow();
+      return true;
     };
     const g = document.getElementById(GATE_ID);
     if (g) g.remove();
@@ -1508,17 +1530,14 @@
       const lo = document.getElementById('dvp-logout');
       if (lo) lo.addEventListener('click', () => { logout(); }, { passive: true });
     }
-    clearInterval(window.__durnitiGateCheck);
-    window.__durnitiGateCheck = setInterval(async () => {
-      const a = activeSession;
-      if (!a) return;
-      let cur;
-      try { cur = await rdb('/keys/' + a.key); } catch (e) { return; }
-      const bound = (cur && typeof cur.device === 'string' && cur.device) || bindsRead()[a.key];
-      if (!cur || cur.active === false || isExpired(cur) || bound !== a.dev) {
-        revoke('Key expired or revoked — login again');
+    if (!listenersAdded) {
+      listenersAdded = true;
+      for (const ev of ['visibilitychange', 'focus', 'pageshow', 'online']) {
+        addEventListener(ev, () => { if (activeSession) validateNow(); }, true);
       }
-    }, 15000);
+    }
+    clearInterval(window.__durnitiGateCheck);
+    window.__durnitiGateCheck = setInterval(validateNow, 2500);
   }
   function showGate(msg) {
     hideBoot();
