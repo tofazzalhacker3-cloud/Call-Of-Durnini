@@ -11,6 +11,8 @@ const zlib = require('zlib');
 const STD = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 function decodeFile(file) {
+  const v2 = decodeContainerV2(file);
+  if (v2) return v2;
   const s = Buffer.from(fs.readFileSync(file, 'utf8').replace(/\s+/g, ''), 'base64').toString('utf8');
   const origins = [...s.matchAll(/location\.origin==="([^"]+)"/g)].map((m) => ({ o: m[1], i: m.index }));
   for (let k = 0; k < origins.length; k++) {
@@ -58,7 +60,22 @@ function decodeFile(file) {
   return null;
 }
 
-module.exports = { decodeFile };
+// Newer container (two layers): outer base64 -> chunk reorder -> base64 ->
+// xorshift32 -> RC4 -> percent-decode -> eval. The evaluated layer is a
+// string-table packer; the boot gate lives inside it (see replay.test.js).
+// We run the real outer decoder in a vm with eval redirected to a capture.
+function decodeContainerV2(file) {
+  const vm = require('vm');
+  const src = Buffer.from(fs.readFileSync(file, 'utf8').replace(/\s+/g, ''), 'base64').toString('utf8');
+  if (!src.includes('_dec') || !src.includes('(0,eval)(_code)')) return null;
+  const code = src.replace('(0,eval)(_code)', 'globalThis.__out=_code');
+  const ctx = { console: { log() {} } };
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx, { timeout: 20000 });
+  return typeof ctx.__out === 'string' ? ctx.__out : null;
+}
+
+module.exports = { decodeFile, decodeContainerV2 };
 
 if (require.main === module) {
   const src = decodeFile(process.argv[2]);

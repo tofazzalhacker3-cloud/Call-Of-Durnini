@@ -108,17 +108,38 @@ async function main() {
   // 1) harness (what main.js does at dom-ready)
   w.eval(HARNESS_JS);
 
-  // 2) real payload
+  // 2) boot gate (newer payloads): seed a device record whose fingerprint
+  //    matches this page and answer the gate's key lookup offline.
+  {
+    const fnv = (str, seed) => {
+      let n = seed >>> 0;
+      for (let i = 0; i < str.length; i++) { n ^= str.charCodeAt(i); n = Math.imul(n, 16777619) >>> 0; }
+      return n.toString(16).padStart(8, '0');
+    };
+    const devId = 'dn-test-device';
+    w.localStorage.setItem('durnitiDev', devId);
+    const fp = [devId, w.navigator.userAgent, w.navigator.language,
+      (w.screen.width || 0) + 'x' + (w.screen.height || 0),
+      Intl.DateTimeFormat().resolvedOptions().timeZone || ''].join('|');
+    const dev = fnv(fp, 2166136261) + fnv(fp.split('').reverse().join(''), 2654435769);
+    w.localStorage.setItem('durnitiAuth', JSON.stringify({ key: 'TEST-KEY', dev, exp: 4102444800000 }));
+    w.fetch = async () => ({ ok: true, status: 200, json: async () => ({ device: dev, active: true, exp: 4102444800000 }) });
+  }
+
+  // 3) real payload
   w.eval(fs.readFileSync(PAYLOAD, 'utf8'));
 
   // 3) fake game: scene + camera + presences in the SAME realm so the payload's
   //    patched WeakMap/Map prototypes see the pokes
   const game = makeGame({ Map: w.Map, WeakMap: w.WeakMap });
-  game.poke();
-  game.handshake();
 
+  // The boot gate resolves asynchronously (key lookup), so the engine hooks
+  // land after the first tick. A real game keeps touching these paths every
+  // frame; keep poking for the whole window to match that.
   const t0 = Date.now();
-  while (Date.now() - t0 < 1400) {
+  while (Date.now() - t0 < 2500) {
+    game.poke();
+    game.handshake();
     game.scene.updateMatrixWorld(true);
     game.camera.rotation.set(0, 0, 0);
     await new Promise((r) => setTimeout(r, 25));
