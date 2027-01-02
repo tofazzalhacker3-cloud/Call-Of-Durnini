@@ -1,0 +1,61 @@
+name: Build Stealth EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "pc-app-stealth/**"
+      - ".github/workflows/build-stealth-exe.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build portable stealth EXE
+    runs-on: windows-latest
+    env:
+      RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+    defaults:
+      run:
+        working-directory: pc-app-stealth
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run pipeline tests (decode payload + replay)
+        run: node test/replay.test.js
+
+      - name: Build EXE
+        run: npx electron-builder --win portable --publish never
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: call-of-durniti-stealth-exe
+          path: pc-app-stealth/dist/*.exe
+          if-no-files-found: error
+
+      # Optional: attach the build to a GitHub Release so testers get a stable
+      # download link. Runs only when the repo secret RELEASE_TOKEN is set
+      # (a fine-grained PAT with contents:write on this repo).
+      - name: Publish to release
+        if: ${{ env.RELEASE_TOKEN != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          set -e
+          VER=$(node -p "require('./package.json').version")
+          TAG="v${VER}-stealth"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Call of Durniti Stealth $VER" --notes "Auto build from commit ${GITHUB_SHA}" || true
+          gh release upload "$TAG" dist/*.exe --clobber
