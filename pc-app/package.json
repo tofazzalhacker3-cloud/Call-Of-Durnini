@@ -1,6 +1,6 @@
 {
   "name": "call-of-durniti-hack",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Call of Durniti Hack - PC launcher: game loads first, panel injected after load",
   "main": "main.js",
   "scripts": {
@@ -28,7 +28,9 @@
       "target": [
         {
           "target": "portable",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "icon": "build/icon.ico",
